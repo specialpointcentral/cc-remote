@@ -5,8 +5,10 @@ import { hostname, userInfo } from "node:os";
 import { resolve } from "node:path";
 import { hostPlugins } from "./args";
 import { grantsSession } from "./grants";
+import { describe, rebuildFork, sentTranscript } from "./fork-history";
 import { bundle, checkScript, installScript, type Need, type Ready, readyFields } from "./host-files";
 import { HostFiles } from "./host-fs";
+import { LOCAL } from "./names";
 import { sessionHooks } from "./hooks";
 import { HostProcess, type RelayPlan, type WatchLink } from "./host-process";
 import { Monitors } from "./monitor";
@@ -37,6 +39,15 @@ export function reconnectGrace(): number {
   if (value === "0") return 0;
   return seconds(value, 1800);
 }
+
+/**
+ * The smallest fork transcript (bytes, as sent) that the host rebuilds from its parent's instead of
+ * getting it whole (fork-history.ts): CC_REMOTE_FORK_REBUILD_MIN, 1 MiB by default.
+ */
+const forkRebuildMin = () => {
+  const n = Number(Bun.env.CC_REMOTE_FORK_REBUILD_MIN);
+  return Bun.env.CC_REMOTE_FORK_REBUILD_MIN?.trim() && Number.isFinite(n) && n >= 0 ? n : undefined;
+};
 
 /** How long the relay's link may stay silent before it counts as dead: CC_REMOTE_LINK_TIMEOUT, 45 seconds by default. */
 export const linkTimeout = () => seconds(Bun.env.CC_REMOTE_LINK_TIMEOUT, 45);
@@ -344,6 +355,22 @@ export function launch(
 
   const child: HostProcess = new HostProcess({
     start: (shared) => [...ssh(shared), command],
+    rebuild: async (missing, run) => {
+      const i = needs.findIndex((n) => n.kind === "transcript");
+      const need = needs[i];
+      if (need?.kind !== "transcript" || !missing.includes(i) || Bun.env.CC_REMOTE_FORK_REBUILD?.trim() === "0") return missing;
+      const sent = sentTranscript(need.sessionId, cwd, need.filter);
+      if (!sent) return missing;
+      // What proxy.ts does to the transcript lines it mirrors, as the host's copy and this one stand under redaction.
+      const text = (s: string) => JSON.stringify(redaction().text(s)).slice(1, -1);
+      const outcome = await rebuildFork(
+        need.sessionId, sent, (id) => sentTranscript(id, cwd, need.filter), enter(cwd),
+        (command, input) => run((shared) => [...ssh(shared), command], input),
+        { min: forkRebuildMin(), mirror: { names: LOCAL, host: text(hostDir(cwd)), local: text(cwd) } },
+      );
+      if (outcome.reason !== "not a fork") process.stderr.write(`${describe(outcome)}\n`);
+      return outcome.path === "whole" ? missing : missing.filter((m) => m !== i);
+    },
     upload: (missing, shared) => {
       if (project.skipped.length && missing.some((i) => needs[i]!.kind === "project")) {
         console.error(`cc-remote: not copying to the host: ${project.skipped.join(", ")}`);

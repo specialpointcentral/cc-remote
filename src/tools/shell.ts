@@ -1,5 +1,5 @@
 import { tool } from "@anthropic-ai/claude-agent-sdk";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, openSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -162,6 +162,19 @@ async function run(shell: Shell, ws: Workspace, command: string, timeoutMs: numb
   return first.retry ? runOnce(shell, ws, command, timeoutMs, abort) : first;
 }
 
+/**
+ * A shell directory that is gone, such as a temporary one the last command removed, would fail
+ * every later command before it starts: the shell goes back to the project's, as Claude Code's
+ * does, and says so. Undefined when the directory is still there.
+ */
+export function resetGoneCwd(ws: Workspace): string | undefined {
+  try {
+    if (statSync(ws.cwd).isDirectory()) return undefined;
+  } catch {}
+  ws.cwd = ws.root;
+  return `Shell cwd was reset to ${ws.root}`;
+}
+
 /** run_in_background: output goes to a file the model can Read; the command stops with cc-remote. */
 async function background(shell: Shell, ws: Workspace, command: string) {
   const launch = await shell.launch(command, ws);
@@ -193,11 +206,13 @@ export const shellTool = (shell: Shell) => (ws: Workspace) => tool(
     // The user's deny rules hold in every mode. In bypassPermissions claude never asks us first.
     const denied = refusal(command, ws.root, shell.name);
     if (denied) return err(denied);
+    const reset = resetGoneCwd(ws);
     if (run_in_background) return background(shell, ws, command);
     const limit = Math.min(Math.max(timeout ?? 120_000, 1_000), 600_000);
     const { out, code, timedOut } = await run(shell, ws, command, limit, (extra as { signal?: AbortSignal })?.signal);
 
     let text = out.length > MAX_OUTPUT ? `${out.slice(0, MAX_OUTPUT)}\n\n... [output truncated]` : out.trimEnd();
+    if (reset) text = `${reset}${text ? `\n${text}` : ""}`;
     if (timedOut) text += `${text ? "\n" : ""}Command timed out after ${limit}ms`;
     else if (code !== 0) text += `${text ? "\n" : ""}Exit code ${code}`;
     if (timedOut || code !== 0) return err(text);

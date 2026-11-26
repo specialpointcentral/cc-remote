@@ -469,6 +469,26 @@ If you resume a session the server has never seen, such as a fork, cc-remote cop
 server first. On the server, each local directory gets its own working folder at
 `~/.cc-remote/ws/<your hostname>/<local path>/`.
 
+A fork made with the Agent SDK's `forkSession` (Orca's "branch from a message") is a copy of its
+parent's records up to the branch point, each with new ids. When the server already has the
+parent, cc-remote doesn't send the fork whole: it sends a plan, and the server's python3 rebuilds
+the fork from its own copy of the parent's records, taking from each one what is unchanged and
+what the plan carries as it is for the rest. The rebuilt transcript is kept only if every line and
+the whole come out byte for byte as the one that would have been sent (under redaction, as it would
+have been sent), and is put in place the way an upload is: never over a transcript the server
+already has, so a fork that has gone on there is never touched. A line that doesn't come out right
+(the server's parent differs there) is sent again as it is, once; whatever still doesn't add up, or
+can't be tried (no parent on either side, no python3 there, a fork under 1 MiB, not a fork at all),
+goes up whole as before. Each start says which it was and how much it sent, in ids, counts and
+sizes only:
+
+```
+cc-remote: fork history <id>: rebuilt on the host from <parent>, 7.9 MiB sent instead of 70.8 MiB [path=rebuilt rounds=2 sent=… whole=… reused=7190]
+cc-remote: fork history <id>: sending the whole transcript (70.8 MiB): the host has no transcript of the parent [path=whole rounds=1 …]
+```
+
+`CC_REMOTE_FORK_REBUILD=0` turns it off, and `CC_REMOTE_FORK_REBUILD_MIN` (bytes) changes the 1 MiB.
+
 **Starting a session.** Before claude starts, one check on the server looks for what the session
 needs: the transcript of a session being resumed, plugins the client passes, and the project's
 `.claude/commands`, `.claude/skills` and `.claude/agents` (see [Limits](#limits)). Plugins come as

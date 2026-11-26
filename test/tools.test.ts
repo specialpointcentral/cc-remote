@@ -178,6 +178,21 @@ describe("Bash", () => {
     const other = makeBash(workspace(tmpdir()));
     expect((await call(other, { command: "pwd -P" })).text).toBe(Bun.spawnSync(["realpath", tmpdir()]).stdout.toString().trim());
   });
+  test("goes back to the project's directory when the one it was in is gone, and says so", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cc-remote-gone-"));
+    const space = workspace(root);
+    const own = makeBash(space);
+    // Where a command that removed its own folder (`cd "$(mktemp -d)" ... rm -rf "$PWD"`) left it.
+    mkdirSync(join(root, "tmp"));
+    space.cwd = join(root, "tmp");
+    rmSync(space.cwd, { recursive: true });
+    const after = await call(own, { command: "pwd -P" });
+    expect(after.error).toBe(false);
+    const real = Bun.spawnSync(["realpath", root]).stdout.toString().trim();
+    expect(after.text).toBe(`Shell cwd was reset to ${root}\n${real}`);
+    expect((await call(own, { command: "pwd -P" })).text).toBe(real);
+    rmSync(root, { recursive: true, force: true });
+  });
   test("resolves relative paths against the workspace", async () => {
     await call(write, { file_path: "rel.txt", content: "here" });
     expect(await Bun.file(join(dir, "rel.txt")).text()).toBe("here");

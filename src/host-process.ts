@@ -33,6 +33,11 @@ export type Plan = {
   start(shared: boolean): string[];
   /** ssh's argv and stdin for copying the needs the check found missing, by index. */
   upload(missing: number[], shared: boolean): { argv: string[]; input: Uint8Array };
+  /**
+   * Before the upload: makes what it can of the missing needs on the host itself, running commands
+   * there with `run`, and resolves to the indexes still missing, which the upload then sends.
+   */
+  rebuild?(missing: number[], run: Channel): Promise<number[]>;
   tokens: Tokens;
   /**
    * Gets what follows the token on the ready line (see Ready in host-files.ts), and says why
@@ -45,6 +50,9 @@ export type Plan = {
   /** When the start may come up under the relay, how to keep it going. */
   relay?: RelayPlan;
 };
+
+/** Runs a command on the host over one more channel (ssh's argv for it, by whether it may share a connection) with this stdin. */
+export type Channel = (argv: (shared: boolean) => string[], input: Uint8Array) => Promise<{ code: number | null; out: string }>;
 
 /** Runs the Monitor commands claude on the host asks this machine to run (monitor.ts). */
 export type Watcher = {
@@ -97,6 +105,8 @@ export const REFUSED = /administratively prohibited|session request failed|sessi
 
 /** Output kept from a channel before claude starts: shown when it fails, or once claude is up. */
 const HELD_BYTES = 64 << 10;
+/** How much of a channel's stdout is kept: a rebuild's answer names its lines that came out wrong. */
+const OUT_BYTES = 16 << 20;
 
 /**
  * Stops a claude that started under the relay but must not go on: connects, asks for the end,
@@ -281,7 +291,17 @@ export class HostProcess extends EventEmitter {
       }
       if (!this.stopping && r.missing?.length && !uploaded) {
         uploaded = true;
-        const up = await this.upload(r.missing, shared);
+        let missing = r.missing;
+        if (this.plan.rebuild) {
+          missing = await this.plan.rebuild(missing, async (argv, input) => {
+            const ran = await this.channel(argv, input, shared);
+            shared = ran.shared;
+            return { code: ran.code, out: ran.out };
+          });
+          if (this.stopping) return this.finish(null, this.stopSignal);
+          if (!missing.length) continue;
+        }
+        const up = await this.upload(missing, shared);
         shared = up.shared;
         if (up.ok) continue;
         process.stderr.write(up.held);
@@ -390,26 +410,38 @@ export class HostProcess extends EventEmitter {
 
   /** Copies the missing needs to the host over one more channel, or two when sshd refuses it one. */
   private async upload(missing: number[], shared: boolean) {
+    const plan = this.plan.upload(missing, shared);
+    // The bundle is the same either way; only the connection changes.
+    const ran = await this.channel((s) => (s === shared ? plan.argv : this.plan.upload(missing, s).argv), plan.input, shared);
+    return { ok: ran.code === 0, shared: ran.shared, held: ran.out + ran.err, code: ran.code, signal: ran.signal };
+  }
+
+  /**
+   * Runs one command on the host over a channel of its own, on a connection of its own when sshd
+   * refuses the shared one another session. Its stdout and stderr are kept apart, each cut at
+   * HELD_BYTES; stdout may be longer, up to OUT_BYTES, since a command's answer is read from it.
+   */
+  private async channel(argv: (shared: boolean) => string[], input: Uint8Array, shared: boolean) {
     for (;;) {
-      const { argv, input } = this.plan.upload(missing, shared);
-      const child = this.spawn(argv);
-      let held = "";
-      child.stdout!.on("data", (chunk: Buffer) => { if (held.length < HELD_BYTES) held += chunk; });
-      child.stderr!.on("data", (chunk: Buffer) => { if (held.length < HELD_BYTES) held += chunk; });
+      const child = this.spawn(argv(shared));
+      let out = "";
+      let err = "";
+      child.stdout!.on("data", (chunk: Buffer) => { if (out.length < OUT_BYTES) out += chunk; });
+      child.stderr!.on("data", (chunk: Buffer) => { if (err.length < HELD_BYTES) err += chunk; });
       child.stdin!.end(input);
       if (this.stopping) child.kill("SIGTERM");
       const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((settle) => {
         child.once("error", (e) => {
-          held += `cc-remote: ${e.message}\n`;
+          err += `cc-remote: ${e.message}\n`;
           settle({ code: 1, signal: null });
         });
         child.once("close", (code: number | null, signal: NodeJS.Signals | null) => settle({ code, signal }));
       });
-      if (result.code === 255 && shared && !this.stopping && REFUSED.test(held)) {
+      if (result.code === 255 && shared && !this.stopping && REFUSED.test(out + err)) {
         shared = false;
         continue;
       }
-      return { ok: result.code === 0, shared, held, ...result };
+      return { ...result, out, err, shared };
     }
   }
 

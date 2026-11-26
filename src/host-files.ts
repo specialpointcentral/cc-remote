@@ -225,7 +225,37 @@ export function installScript(needs: Need[], missing: number[]): string {
     }
     return `{ ${syncedTest(need.stamp)} || { ${installCommand(from(i), need.stamp)}; }; }`;
   });
-  // Named after this process on the host, so no other upload, of this cc-remote or another, uses it.
-  const scratch = `held= && U="$HOME"/.cc-remote/.upload-v1.$$ && rm -rf "$U" && mkdir -p "$U" && tar -xmf - -C "$U"`;
+  return inScratch(`tar -xmf - -C "$U"`, steps);
+}
+
+/**
+ * sh: makes the scratch folder $U, fills it with `fill`, then runs `steps` under the install lock,
+ * and removes the scratch folder whatever happened. The folder is named after this process on the
+ * host, so no other upload, of this cc-remote or another, uses it; one a killed upload left behind
+ * is never where claude looks.
+ */
+function inScratch(fill: string, steps: string[]): string {
+  const scratch = `held= && U="$HOME"/.cc-remote/.upload-v1.$$ && rm -rf "$U" && mkdir -p "$U" && ${fill}`;
   return `${[scratch, LOCK, ...steps].join(" && ")}; s=$?; [ -z "$held" ] || rmdir "$L"; rm -rf "$U"; exit $s`;
+}
+
+/** What rebuildScript prints after the rebuild's answer, followed by `installed` or `exists`. */
+export const placedLine = (token: string) => `${token}-placed`;
+
+/**
+ * sh, run in the host folder: rebuilds the transcript of session `sessionId`, a fork of `parentId`,
+ * from the parent's transcript there, by `script` (fork-rebuild.py) with the plan on stdin, into
+ * the scratch folder; then, under the install lock, puts it in place as the upload would, unless a
+ * session that started meanwhile already has one. The rebuild prints its answer after `token`;
+ * once in place, this prints placedLine(token) and `installed`, or `exists` for a transcript it
+ * left as it was. Without a python3 of 3.6 or later it answers so (`no-python`) and fails.
+ */
+export function rebuildScript(sessionId: string, parentId: string, script: string, token: string): string {
+  const fit = `py=$(${REMOTE_PATH} command -v python3 2>/dev/null) && "$py" -S -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null`;
+  const py = `{ ${fit} || { printf '%s {"ok":false,"why":"no-python"}\\n' ${quote(token)}; false; }; }`;
+  const build = `${py} && ${PROJECTS} && "$py" -S -c ${quote(script)} ${transcript(parentId)} "$U"/0 ${quote(token)}`;
+  const dest = transcript(sessionId);
+  const placed = quote(placedLine(token));
+  const put = `mkdir -p "$P" && { if [ -f ${dest} ]; then printf '%s exists\\n' ${placed}; else mv "$U"/0 ${dest} && printf '%s installed\\n' ${placed}; fi; }`;
+  return inScratch(build, [put]);
 }

@@ -399,6 +399,22 @@ Claude Code 的钩子文档，所以 PreToolUse 钩子可以拒绝、询问或�
 cc-remote 会先把它复制到服务器。在服务器上，每个本地目录都有一个独立的工作目录，位于
 `~/.cc-remote/ws/<你的主机名>/<本地路径>/`。
 
+用 Agent SDK 的 `forkSession` 做出的 fork（Orca 的“从某条消息分支”）是父会话在分支点之前的记录的副本，
+每条记录都有新的 id。服务器上已经有父会话时，cc-remote 不会整份发送 fork，而是发一份计划，由服务器上的
+python3 用它自己那份父记录重建：每条记录里没变的部分取自服务器的父记录，其余的由计划原样带去。只有当
+每一行和整体都与本应发送的内容逐字节一致（开启脱敏时，指脱敏后本应发送的内容），重建结果才会保留，并
+按上传同样的方式落盘：服务器上已有的会话记录不会被覆盖，所以在服务器上已经继续对话的 fork 不会被动到。
+某一行对不上（服务器上的父记录在那里不同）时，那一行只补发一次；仍然对不上，或者无法尝试（两边缺父会话、
+服务器没有 python3、fork 不足 1 MiB、根本不是 fork），就和以前一样整份上传。每次启动都会说明走了哪条路、
+发了多少，只含 id、数量和大小：
+
+```
+cc-remote: fork history <id>: rebuilt on the host from <parent>, 7.9 MiB sent instead of 70.8 MiB [path=rebuilt rounds=2 sent=… whole=… reused=7190]
+cc-remote: fork history <id>: sending the whole transcript (70.8 MiB): the host has no transcript of the parent [path=whole rounds=1 …]
+```
+
+`CC_REMOTE_FORK_REBUILD=0` 可关闭这一功能，`CC_REMOTE_FORK_REBUILD_MIN`（字节）可调整 1 MiB 的门槛。
+
 **启动会话。** claude 启动之前，会在服务器上做一次检查，看会话需要的东西在不在：要恢复的会话记录、
 客户端传来的插件，以及项目的 `.claude/commands`、`.claude/skills` 和 `.claude/agents`（见[限制](#限制)）。
 插件可以通过 `--plugin-dir` 传来；SDK 用 `pluginDelivery: 'initialize'` 时则放在它的第一个请求里，

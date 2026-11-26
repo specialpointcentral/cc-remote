@@ -31,6 +31,8 @@ export const TEAMS_OFF = ' [--settings] [{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT
  * - FAKE_CLAUDE_MONITOR: claude runs a line `MONITOR <token>` as its Monitor tool would run a
  *   command cc-remote rewrote (monitor.ts), and prints `monitor exit <status>` after it.
  * - FAKE_CLAUDE_TEE: a file where claude also writes its arguments and stdin, as it received them.
+ * - FAKE_SSH_STDIN: a path prefix; each run's stdin, as the host got it, is also kept in
+ *   `<prefix>.<pid>`, for what went over the wire.
  *
  * And for setup's checks, all off unless set:
  *
@@ -90,6 +92,13 @@ export HOME="$FAKE_HOST_HOME"
 [ -z "$FAKE_HOST_PATH" ] || export PATH="$FAKE_HOST_PATH"
 [ -z "$FAKE_LOGIN_SHELL" ] || export SHELL="$FAKE_LOGIN_SHELL"
 if [ -n "$FAKE_HOST_CONFIG" ]; then export CLAUDE_CONFIG_DIR="$FAKE_HOST_CONFIG"; else unset CLAUDE_CONFIG_DIR; fi
+if [ -n "$FAKE_SSH_STDIN" ]; then
+  # Only the channels cc-remote ends the stdin of (an upload, a rebuild): a start's stays open for claude.
+  case "$1" in *.upload-v1.*)
+    tee "$FAKE_SSH_STDIN.$$" | sh -c "$1"
+    exit $?;;
+  esac
+fi
 exec sh -c "$1"
 `);
   chmodSync(ssh, 0o755);

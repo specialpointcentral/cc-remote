@@ -375,7 +375,7 @@ export function launch(
       if (project.skipped.length && missing.some((i) => needs[i]!.kind === "project")) {
         console.error(`cc-remote: not copying to the host: ${project.skipped.join(", ")}`);
       }
-      return { argv: [...ssh(shared), `${enter(cwd)} && ${installScript(needs, missing)}`], input: bundle(needs, missing) };
+      return { argv: [...ssh(shared), `${enter(cwd)} && ${installScript(needs, missing)}`], input: () => bundle(needs, missing) };
     },
     tokens,
     ready: (rest) => {

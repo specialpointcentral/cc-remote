@@ -81,6 +81,7 @@ export const mirror: SessionStore = {
 
 /** The local transcript of a session, preferring the one under this directory's project. */
 export function localTranscript(sessionId: string, cwd: string): string | undefined {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) return undefined;
   const own = join(projectsDir(), projectKey(cwd), `${sessionId}.jsonl`);
   if (existsSync(own)) return own;
   try {

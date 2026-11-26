@@ -155,18 +155,24 @@ export function forkPlan(child: string, sent: Uint8Array, parentSent: (id: strin
   const all = text(sent);
   if (all === undefined) return { reason: "transcript is not UTF-8" };
   const rows = all.split("\n");
-  const records = rows.map(parse);
+  const sources: (string | undefined)[] = [];
+  let invalid = false;
   const parents = new Set<string>();
   let foreign = false;
-  for (const r of records) {
+  for (const line of rows) {
+    const r = parse(line);
+    const from = r?.forkedFrom;
+    sources.push(typeof from?.messageUuid === "string" ? from.messageUuid : undefined);
+    if (from !== undefined && (typeof from?.sessionId !== "string" || typeof from?.messageUuid !== "string" || r?.sessionId !== child)) invalid = true;
     if (r?.sessionId !== undefined && r.sessionId !== child) foreign = true;
     if (typeof r?.forkedFrom?.sessionId === "string" && typeof r.forkedFrom.messageUuid === "string") parents.add(r.forkedFrom.sessionId);
   }
   if (!parents.size) return { reason: "not a fork" };
   // The metadata must be this session's: every record of it names it, as the SDK's fork writes them.
-  if (foreign) return { reason: "transcript names another session" };
+  if (foreign || invalid) return { reason: "transcript names another session" };
   if (parents.size > 1) return { reason: "forked from more than one session" };
   const parent = [...parents][0]!;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(parent) || parent === child) return { reason: "invalid parent id" };
   if (sent.length < min) return { reason: "small" };
 
   const parentBytes = parentSent(parent);
@@ -179,15 +185,15 @@ export function forkPlan(child: string, sent: Uint8Array, parentSent: (id: strin
   }
 
   const ops: Op[] = rows.map((line, i) => {
-    const from = records[i]?.forkedFrom;
-    const source = from?.sessionId === parent && typeof from.messageUuid === "string" ? byUuid.get(from.messageUuid) : undefined;
+    const from = sources[i];
+    const source = from !== undefined ? byUuid.get(from) : undefined;
     const mine = source === undefined ? undefined : members(line);
     const theirs = mine && members(source!);
     if (!mine || !theirs || `{${mine.map((m) => m[1]).join(",")}}` !== line) return { kind: "L", text: line };
     const had = new Map(theirs);
     const copy = new Set(mine.filter(([k, t]) => had.get(k) === t).map(([k]) => k));
     if (!copy.size) return { kind: "L", text: line };
-    return { kind: "F", from: from!.messageUuid as string, digest: sha256(line).slice(0, 32), text: line, members: mine, copy };
+    return { kind: "F", from: from!, digest: sha256(line).slice(0, 32), text: line, members: mine, copy };
   });
   if (!ops.some((op) => op.kind === "F")) return { reason: "no record of the parent to reuse" };
   return { child, parent, ops, size: sent.length, sha256: createHash("sha256").update(sent).digest("hex"), ...(mirror ? { mirror } : {}) };
@@ -247,7 +253,7 @@ function readAnswer(out: string, token: string, code: number | null): Answer {
   }
   if (!answer) return { ok: false, why: `the rebuild ended without an answer (exit ${code ?? "by signal"})` };
   if (!answer.ok) return { ok: false, why: answer.why ?? "unknown", lines: answer.lines, more: answer.more };
-  if (placed !== "installed" && placed !== "exists") return { ok: false, why: "not put in place" };
+  if (code !== 0 || (placed !== "installed" && placed !== "exists")) return { ok: false, why: "not put in place" };
   return { ok: true, placed, reused: answer.reused ?? 0 };
 }
 
@@ -324,7 +330,7 @@ async function attempt(
     const result = await run(`${enter} && ${rebuildScript(child, plan.parent, script, token)}`, body);
     const answer = readAnswer(result.out, token, result.code);
     if (answer.ok) return { ...outcome, path: answer.placed === "exists" ? "exists" : "rebuilt", reused: answer.reused };
-    outcome.reason = WHY[answer.why] ?? answer.why;
+    outcome.reason = WHY[answer.why] ?? (answer.why.startsWith("the rebuild ended without an answer") ? `the rebuild ended without an answer (exit ${result.code ?? "by signal"})` : "unrecognized rebuild response");
     if (answer.why !== "mismatch" || !answer.lines) return outcome;
     plan = refinePlan(plan, answer.lines, answer.more ?? 0);
     if (!plan) return { ...outcome, reason: "too many records of the parent differ" };

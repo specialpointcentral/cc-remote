@@ -32,7 +32,7 @@ export type Plan = {
   /** ssh's argv for the start: the check, then claude. Without `shared`, a connection of its own. */
   start(shared: boolean): string[];
   /** ssh's argv and stdin for copying the needs the check found missing, by index. */
-  upload(missing: number[], shared: boolean): { argv: string[]; input: Uint8Array };
+  upload(missing: number[], shared: boolean): { argv: string[]; input: Uint8Array | (() => Uint8Array) };
   /**
    * Before the upload: makes what it can of the missing needs on the host itself, running commands
    * there with `run`, and resolves to the indexes still missing, which the upload then sends.
@@ -412,7 +412,7 @@ export class HostProcess extends EventEmitter {
   private async upload(missing: number[], shared: boolean) {
     const plan = this.plan.upload(missing, shared);
     // The bundle is the same either way; only the connection changes.
-    const ran = await this.channel((s) => (s === shared ? plan.argv : this.plan.upload(missing, s).argv), plan.input, shared);
+    const ran = await this.channel((s) => (s === shared ? plan.argv : this.plan.upload(missing, s).argv), typeof plan.input === "function" ? plan.input() : plan.input, shared);
     return { ok: ran.code === 0, shared: ran.shared, held: ran.out + ran.err, code: ran.code, signal: ran.signal };
   }
 
@@ -424,9 +424,14 @@ export class HostProcess extends EventEmitter {
   private async channel(argv: (shared: boolean) => string[], input: Uint8Array, shared: boolean) {
     for (;;) {
       const child = this.spawn(argv(shared));
-      let out = "";
+      const chunks: Buffer[] = [];
+      let bytes = 0;
       let err = "";
-      child.stdout!.on("data", (chunk: Buffer) => { if (out.length < OUT_BYTES) out += chunk; });
+      child.stdout!.on("data", (chunk: Buffer) => {
+        const n = Math.min(chunk.length, OUT_BYTES - bytes);
+        if (n > 0) chunks.push(chunk.subarray(0, n));
+        bytes += n;
+      });
       child.stderr!.on("data", (chunk: Buffer) => { if (err.length < HELD_BYTES) err += chunk; });
       child.stdin!.end(input);
       if (this.stopping) child.kill("SIGTERM");
@@ -437,6 +442,7 @@ export class HostProcess extends EventEmitter {
         });
         child.once("close", (code: number | null, signal: NodeJS.Signals | null) => settle({ code, signal }));
       });
+      const out = Buffer.concat(chunks, bytes).toString("utf8");
       if (result.code === 255 && shared && !this.stopping && REFUSED.test(out + err)) {
         shared = false;
         continue;

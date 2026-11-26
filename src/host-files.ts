@@ -201,6 +201,15 @@ export function bundle(needs: Need[], missing: number[]): Uint8Array {
  */
 const LOCK = `L="$HOME"/.cc-remote/.install-lock && n=0 && until mkdir "$L" 2>/dev/null; do n=$((n + 1)); if [ "$n" -ge 50 ]; then rmdir "$L" 2>/dev/null; n=0; fi; sleep 0.1 2>/dev/null || sleep 1; done && held=1`;
 
+/** Publish a complete file without replacing a competing writer, even across filesystems. */
+function placeTranscript(id: string, source: string): string {
+  const name = quote(`${id}.jsonl`);
+  const dest = transcript(id);
+  return `mkdir -p "$P" && { if [ -f ${dest} ]; then placed=exists; else `
+    + `D=$(mktemp -d "$P/.cc-remote-place.XXXXXXXX") && mv ${source} "$D"/${name} && `
+    + `{ if ln "$D"/${name} "$P/" 2>/dev/null; then placed=installed; else [ -f ${dest} ] && placed=exists; fi; }; fi; }`;
+}
+
 /**
  * sh, run in the host folder: unpacks a bundle from stdin into a scratch folder, then, under the
  * install lock, puts each need in its place unless a session that started meanwhile already has.
@@ -216,8 +225,7 @@ export function installScript(needs: Need[], missing: number[]): string {
       return `{ [ -e ${dest} ] || { ${make}mkdir -p "$(dirname ${dest})" && mv ${from(i)} ${dest}; }; }`;
     }
     if (need.kind === "transcript") {
-      const dest = transcript(need.sessionId);
-      return `${PROJECTS} && mkdir -p "$P" && { [ -f ${dest} ] || mv ${from(i)} ${dest}; }`;
+      return `${PROJECTS} && ${placeTranscript(need.sessionId, from(i))}`;
     }
     if (need.kind === "relay") {
       const dest = home(need.remote);
@@ -230,13 +238,12 @@ export function installScript(needs: Need[], missing: number[]): string {
 
 /**
  * sh: makes the scratch folder $U, fills it with `fill`, then runs `steps` under the install lock,
- * and removes the scratch folder whatever happened. The folder is named after this process on the
- * host, so no other upload, of this cc-remote or another, uses it; one a killed upload left behind
+ * and removes the scratch folder whatever happened. The folder is unique to this upload; one a killed upload left behind
  * is never where claude looks.
  */
 function inScratch(fill: string, steps: string[]): string {
-  const scratch = `held= && U="$HOME"/.cc-remote/.upload-v1.$$ && rm -rf "$U" && mkdir -p "$U" && ${fill}`;
-  return `${[scratch, LOCK, ...steps].join(" && ")}; s=$?; [ -z "$held" ] || rmdir "$L"; rm -rf "$U"; exit $s`;
+  const scratch = `D= && U= && held= && mkdir -p "$HOME/.cc-remote" && U=$(mktemp -d "$HOME/.cc-remote/.upload-v1.XXXXXXXX") && ${fill}`;
+  return `${[scratch, LOCK, ...steps].join(" && ")}; s=$?; [ -z "$held" ] || rmdir "$L"; [ -z "$D" ] || rm -rf "$D"; [ -z "$U" ] || rm -rf "$U"; exit $s`;
 }
 
 /** What rebuildScript prints after the rebuild's answer, followed by `installed` or `exists`. */
@@ -254,8 +261,6 @@ export function rebuildScript(sessionId: string, parentId: string, script: strin
   const fit = `py=$(${REMOTE_PATH} command -v python3 2>/dev/null) && "$py" -S -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null`;
   const py = `{ ${fit} || { printf '%s {"ok":false,"why":"no-python"}\\n' ${quote(token)}; false; }; }`;
   const build = `${py} && ${PROJECTS} && "$py" -S -c ${quote(script)} ${transcript(parentId)} "$U"/0 ${quote(token)}`;
-  const dest = transcript(sessionId);
-  const placed = quote(placedLine(token));
-  const put = `mkdir -p "$P" && { if [ -f ${dest} ]; then printf '%s exists\\n' ${placed}; else mv "$U"/0 ${dest} && printf '%s installed\\n' ${placed}; fi; }`;
+  const put = `${placeTranscript(sessionId, '"$U"/0')} && printf '%s %s\\n' ${quote(placedLine(token))} "$placed"`;
   return inScratch(build, [put]);
 }

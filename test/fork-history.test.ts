@@ -154,6 +154,10 @@ describe("forkPlan", () => {
     const child = await sdkFork(p, records, c);
     const sent = new TextEncoder().encode(child.text);
     const parentBytes = new TextEncoder().encode(lines(records));
+    for (const bad of ["../parent", "arbitrary metadata", child.id]) {
+      const malformed = Buffer.from(child.text.replaceAll(p, bad));
+      expect(forkPlan(child.id, malformed, () => { throw new Error("invalid parent lookup"); }, 0)).toHaveProperty("reason");
+    }
     const plan = forkPlan(child.id, sent, (id) => (id === p ? parentBytes : undefined), 0);
     expect("reason" in plan).toBe(false);
     if ("reason" in plan) return;
@@ -335,7 +339,7 @@ describe("resuming a fork the host has never seen", () => {
     const noPython = await setup();
     const bin = join(dir, `bin-${projects}`);
     mkdirSync(bin);
-    for (const tool of ["sh", "mkdir", "rm", "rmdir", "mv", "tar", "sed", "pwd", "sleep", "printf", "cat", "env", "dirname", "ls", "chmod", "find", "touch", "ps", "grep", "tee"]) {
+    for (const tool of ["sh", "mkdir", "ln", "mktemp", "rm", "rmdir", "mv", "tar", "sed", "pwd", "sleep", "printf", "cat", "env", "dirname", "ls", "chmod", "find", "touch", "ps", "grep", "tee"]) {
       const found = Bun.which(tool);
       if (found) writeFileSync(join(bin, tool), `#!/bin/sh\nexec ${found} "$@"\n`), chmodSync(join(bin, tool), 0o755);
     }
@@ -409,6 +413,22 @@ describe("resuming a fork the host has never seen", () => {
     expect(paths.filter((p) => p === "rebuilt")).toHaveLength(1);
     expect(paths.length).toBeLessThanOrEqual(3);
     expect(existsSync(join(host.home, ".cc-remote", ".install-lock"))).toBe(false);
+  });
+
+  test("a writer outside the install lock can win final publication without losing its turn", async () => {
+    const s = await setup();
+    const dir = mkdtempSync(join(tmpdir(), "cc-fork-race-"));
+    const wrapper = join(dir, "ln");
+    writeFileSync(wrapper, `#!/bin/sh\nprintf winner > ${quote(s.remote(s.child.id))}\nexec ${quote(Bun.which("ln")!)} "$@"\n`, { mode: 0o755 });
+    try {
+      Bun.env.FAKE_HOST_PATH = `${dir}:${Bun.env.PATH}`;
+      const r = await resume(s.cwd, s.child.id);
+      expect(readFileSync(s.remote(s.child.id), "utf8")).toBe("winner");
+      expect(logged(r.err)).toMatchObject({ path: "exists" });
+    } finally {
+      delete Bun.env.FAKE_HOST_PATH;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a child the host has already, with its new turns, is never touched", async () => {

@@ -26,15 +26,13 @@ const asked = (probes: string[][], argv: string[]) => probes.some((p) => p.lengt
 /**
  * The environment claude gets from the SDK that started it, which ssh would drop: its own
  * variables and Claude Code's settings. Never the login or the provider, which belong to the host,
- * never CLAUDE_CONFIG_DIR, which names a folder on this machine, and never CLAUDE_CODE_ENABLE_CFC,
- * which would have the host's claude drive a browser there, as `--chrome` would (args.ts).
+ * and never CLAUDE_CONFIG_DIR, which names a folder on this machine.
  */
 export function forwardedEnv(env: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(
       (e): e is [string, string] =>
-        e[1] !== undefined && /^CLAUDE_(CODE|AGENT_SDK)_/.test(e[0])
-        && !/_(TOKEN|KEY|SECRET|PASSWORD)(_|$)|^CLAUDE_CODE_USE_|^CLAUDE_CODE_ENABLE_CFC$/.test(e[0]),
+        e[1] !== undefined && /^CLAUDE_(CODE|AGENT_SDK)_/.test(e[0]) && !/_(TOKEN|KEY|SECRET|PASSWORD)(_|$)|^CLAUDE_CODE_USE_/.test(e[0]),
     ),
   );
 }

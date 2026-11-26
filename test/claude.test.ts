@@ -147,6 +147,24 @@ describe("hostLaunch", () => {
     }
   });
 
+  test("--chrome stays here, said once: Claude in Chrome would drive the server's browser; --no-chrome goes on", () => {
+    const said: string[] = [];
+    const error = console.error;
+    console.error = (...a: unknown[]) => void said.push(a.join(" "));
+    try {
+      // As Orca (seen in 1.4.274) adds it when this machine's Claude config enables Claude in Chrome by default.
+      const first = hostLaunch(["--output-format", "stream-json", "--input-format", "stream-json", "--chrome", "--model=x"], "/w", true).args;
+      const again = hostLaunch(["-p", "--chrome"], "/w", false).args;
+      expect(first).not.toContain("--chrome");
+      expect(first.slice(0, 5)).toEqual(["--output-format", "stream-json", "--input-format", "stream-json", "--model=x"]);
+      expect(again).not.toContain("--chrome");
+      expect(hostLaunch(["--input-format", "stream-json", "--no-chrome"], "/w", true).args).toContain("--no-chrome");
+    } finally {
+      console.error = error;
+    }
+    expect(said.filter((l) => l.includes("--chrome"))).toHaveLength(1);
+  });
+
   test("a one-off -p only loses the host's tools", () => {
     // Orca 1.4.251 and 1.4.254's chat title, as test/live/orca.test.ts saw it.
     const argv = [
@@ -242,11 +260,11 @@ describe("argument", () => {
 });
 
 describe("forwardedEnv", () => {
-  test("passes the SDK's settings for claude, never a login, Orca's secrets or the config folder", () => {
+  test("passes the SDK's settings for claude, never a login, Orca's secrets, the config folder or Claude in Chrome", () => {
     expect(forwardedEnv({
       CLAUDE_CODE_ENTRYPOINT: "sdk-ts", CLAUDE_AGENT_SDK_VERSION: "0.3.284", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000", CLAUDE_CODE_OAUTH_TOKEN: "t", CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_API_KEY: "k",
-      CLAUDE_CONFIG_DIR: "/x", ORCA_AGENT_SESSION_SPAWN_TOKEN: "s", PATH: "/bin",
+      CLAUDE_CONFIG_DIR: "/x", ORCA_AGENT_SESSION_SPAWN_TOKEN: "s", PATH: "/bin", CLAUDE_CODE_ENABLE_CFC: "1",
     })).toEqual({
       CLAUDE_CODE_ENTRYPOINT: "sdk-ts", CLAUDE_AGENT_SDK_VERSION: "0.3.284", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000",
     });

@@ -52,6 +52,18 @@ function plainFingerprint(path: string, salt = ""): string {
   return `${basename(path, ext).replace(/[^\w.-]/g, "_")}-${Bun.hash(`${path}\n${files.join("\n")}${salt}`).toString(36)}${ext}`;
 }
 
+let toldChrome = false;
+/**
+ * Says once per process why `--chrome` doesn't reach the host. Orca passes it when this machine's
+ * Claude config has Claude in Chrome enabled by default; the browser it would drive is here, and
+ * the host's claude can't reach it.
+ */
+function chromeLeftOut() {
+  if (toldChrome) return;
+  toldChrome = true;
+  console.error("cc-remote: leaving out --chrome: Claude in Chrome drives the browser on the machine claude runs on, and that is the server, not this one");
+}
+
 /** The flags that name a local plugin, which the host gets a copy of. */
 const PLUGIN_FLAGS = new Set(["--plugin-dir", "--plugin-dir-no-mcp"]);
 
@@ -188,6 +200,9 @@ export function hostLaunch(argv: string[], cwd: string, stream: boolean): HostLa
         launch.uploads.push(plugin.upload);
         out.push(`${flag}=${plugin.path}`);
       }
+    } else if (flag === "--chrome") {
+      // Claude in Chrome drives the browser on the machine claude runs on, which is the host.
+      chromeLeftOut();
     } else if (JSON_OR_FILE.has(flag)) {
       const [value = ""] = values();
       out.push(flag, isJson(value) ? value : inline(value, cwd));

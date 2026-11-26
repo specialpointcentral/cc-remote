@@ -54,6 +54,8 @@ export const REVIEWED: Record<string, string> = {
   "--include-partial-messages": "passed",
   "--replay-user-messages": "passed",
   "--thinking-display": "passed",
+  "--chrome": "left out, said once: Claude in Chrome drives the browser where claude runs, the host (Orca adds it when this machine's Claude config enables it by default)",
+  "--no-chrome": "passed",
   "--add-dir": "kept off the host's command line: local folders, named in the prompt, for the local tools",
   "--plugin-dir": "copied to the host under ~/.cc-remote/plugins, path rewritten",
   "--settings": "passed; a file path would be inlined, JSON goes as is",

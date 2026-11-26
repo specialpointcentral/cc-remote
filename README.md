@@ -331,6 +331,9 @@ Limits with Orca, on top of the [general ones](#limits):
 - Claude in Orca's terminal panes uses the same command, and cc-remote refuses it: an interactive
   `claude` would work on the server's folder, not your project. Use Orca's chats, or acpc in the
   terminal.
+- No Claude in Chrome: it drives the browser on the machine claude runs on, which is the server. When
+  this machine's Claude config enables it by default, Orca adds `--chrome` to its Claude Command;
+  cc-remote leaves that out, says so once, and doesn't pass on `CLAUDE_CODE_ENABLE_CFC` either.
 
 The hooks in the project machine's Claude settings run on the project machine, as they would for a
 local Claude, and so do Orca's agent status hooks where Orca has installed them there (see "Hooks"

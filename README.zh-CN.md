@@ -287,6 +287,9 @@ Orca 只提供"本次会话允许"，没有"总是允许"；需要长期生效�
 - Orca 一次性的 `claude -p` 调用（例如给对话起名）在服务器上运行，不带任何工具。
 - Orca 终端面板里的 Claude 也用这个命令，cc-remote 会拒绝它：交互式的 `claude` 会在服务器的
   文件夹里工作，而不是你的项目。请用 Orca 的对话，或在终端里用 acpc。
+- 不能用 Claude in Chrome：它操控的是 claude 所在机器上的浏览器，也就是服务器。本机的 Claude 配置
+  默认开启它时，Orca 会给 Claude Command 加上 `--chrome`；cc-remote 会去掉这个参数并提示一次，
+  也不会转发 `CLAUDE_CODE_ENABLE_CFC`。
 
 项目机器 Claude 设置里的钩子在项目机器上运行，和本地 Claude 一样；Orca 把 agent 状态钩子装在那里时，
 它们也一样（见[行为](#行为)里的"钩子"）。

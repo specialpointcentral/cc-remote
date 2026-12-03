@@ -211,20 +211,24 @@ cc-remote never updates itself without a yes at a terminal or a click in the plu
 
 ## Viewing usage
 
-Run `cc-remote usage` to ask the remote Claude for its five-hour, seven-day, and available
-model-specific subscription windows and reset times. It also shows the latest completed cc-remote session's cumulative token
+Run `cc-remote usage` to ask the remote Claude for the limits its plan has, with their use and reset
+times: the rows the server lists, under their groups in its order (a five-hour session, a weekly
+limit, a weekly limit of a model such as Fable, or any other), its headline row marked. An account
+without a five-hour window shows none, and a kind of limit cc-remote doesn't know yet still shows.
+It also shows the latest completed cc-remote session's cumulative token
 counts observed on this machine, with the observation time; this is one session, not an account-wide
 total. Use `cc-remote --host <your-server> usage` to choose another server. When the query fails, it
 shows the windows saved earlier, each with when it was observed, and exits with status 1.
 
 On Orca 1.4.248 and later, [`orca-usage-plugin/`](orca-usage-plugin/) adds a separate status-bar
-item for the remote Claude's five-hour limit. On macOS, click it to open a compact popover with
-progress bars, model-specific limits such as Fable, reset countdowns and the latest session's token
+item for the remote Claude's headline limit: the row the server picks for a single value, such as
+the five-hour session or, on a plan without one, a weekly limit. On macOS, click it to open a compact
+popover with a bar for each limit the plan has, reset countdowns and the latest session's token
 breakdown. The popover currently supports macOS and requires a local Swift compiler on first launch.
-Bars are coloured by pace, as in a Claude status line: green at or under the even pace for the time
-gone in the window, amber over it, red over it by 60% of the headroom left. Clicking the status-bar
+Bars are coloured by the server's own grading of each limit (normal, warning, critical); only limits
+cc-remote read from an older reply without it are coloured by pace, as in a Claude status line. Clicking the status-bar
 item refreshes the remote quota through `cc-remote usage`, at most once a minute; normal turns also
-update the account windows, and the plugin refreshes on its own once what it shows is 20 minutes old
+update the limits they report, and the plugin refreshes on its own once what it shows is 20 minutes old
 (30 minutes after a failed refresh). Values older than 30 minutes or past their reset are marked
 stale. The trusted worker runs as the current user, can read cc-remote's host configuration
 and usage cache, and can run `cc-remote usage` to refresh the limits. Setup explains this access and

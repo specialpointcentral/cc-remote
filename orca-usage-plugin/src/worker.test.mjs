@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import activate, { coalesce, deactivate, formatPanel, formatStatus, paceLevel, refreshDue } from './worker.mjs';
+import activate, { coalesce, deactivate, formatLimits, formatLimitStatus, formatPanel, formatStatus, limitRows, limitsDue, paceLevel, refreshDue, rowLabel } from './worker.mjs';
 
 const now = Date.parse('2026-11-19T12:00:00Z');
 const recent = new Date(now - 60_000).toISOString();
@@ -119,6 +119,104 @@ test('refreshes on its own when there is no data, data is getting old, or a wind
   assert.equal(refreshDue(aging, undefined, formatPanel(aging, undefined, now), now), true);
   const reset = { fiveHour: { ...fresh.fiveHour, resetsAt: now - 1 } };
   assert.equal(refreshDue(reset, undefined, formatPanel(reset, undefined, now), now), true);
+});
+
+const row = (kind, group, usedPercent, more = {}) => ({ kind, group, usedPercent, resetsAt: now + 3 * 86400_000, observedAt: recent, ...more });
+
+test('an account without a five-hour window: its own rows, and the server\'s headline on the status bar', () => {
+  const limits = { source: 'server', rows: [
+    row('weekly_all', 'weekly', 1, { severity: 'normal' }),
+    row('weekly_scoped', 'weekly', 2, { scope: 'Fable', severity: 'normal', active: true }),
+  ] };
+  const rows = formatLimits(limitRows(limits), now);
+  assert.deepEqual(rows.map(({ label, used, remaining, level }) => ({ label, used, remaining, level })), [
+    { label: '每周 · 全部模型', used: 1, remaining: '3d 0h', level: 'ok' },
+    { label: '每周 · Fable', used: 2, remaining: '3d 0h', level: 'ok' },
+  ]);
+  assert.ok(!rows.some((r) => /5 小时/.test(r.label)));
+  const status = formatLimitStatus(rows);
+  assert.equal(status.text, '远程 Claude Fable 2%');
+  assert.equal(status.tone, 'neutral');
+  // The headline is the server's pick, even beside a row more used and graded worse.
+  const busier = formatLimits([row('weekly_all', 'weekly', 50, { severity: 'warning' }), row('weekly_scoped', 'weekly', 2, { scope: 'Fable', severity: 'normal', active: true })], now);
+  assert.equal(formatLimitStatus(busier).text, '远程 Claude Fable 2%');
+});
+
+test('colours come from the server\'s grading, never the plugin\'s own; a five-hour headline needs no name', () => {
+  const rows = formatLimits([
+    row('session', 'session', 12, { resetsAt: now + 4.9 * 3600_000, severity: 'critical', active: true }),
+    row('weekly_all', 'weekly', 95, { severity: 'normal' }),
+  ], now);
+  // By pace 12% of a fresh window would warn; the server says critical, and 95% of the week normal.
+  assert.deepEqual(rows.map((r) => [r.label, r.level]), [['5 小时会话', 'high'], ['每周 · 全部模型', 'ok']]);
+  assert.equal(formatLimitStatus(rows).text, '远程 Claude 12%');
+  assert.equal(formatLimitStatus(rows).tone, 'danger');
+});
+
+test('without a headline, the row most in trouble shows, then the most used; unknown kinds show as they are', () => {
+  const rows = formatLimits([
+    row('weekly_all', 'weekly', 70, { severity: 'normal' }),
+    row('monthly_spend', 'monthly', 40, { scope: 'Claude Code', severity: 'warning' }),
+    row('daily_messages', 'daily', 10, { severity: 'normal' }),
+  ], now);
+  assert.deepEqual(rows.map((r) => r.label), ['每周 · 全部模型', 'monthly · Claude Code', 'daily · daily_messages']);
+  assert.equal(formatLimitStatus(rows).text, '远程 Claude Claude Code 40%');
+  const calm = formatLimits([row('weekly_all', 'weekly', 30, { severity: 'normal' }), row('weekly_scoped', 'weekly', 55, { scope: 'Opus', severity: 'normal' })], now);
+  assert.equal(formatLimitStatus(calm).text, '远程 Claude Opus 55%');
+});
+
+test('rows cc-remote made from fixed windows, without grading, colour by pace for their group', () => {
+  const HOUR = 3600_000;
+  const rows = formatLimits([row('session', 'session', 51, { resetsAt: now + 2.5 * HOUR })], now);
+  assert.equal(rows[0].level, 'warn');
+  // A group with no known length: the fixed 50% / 80% scale.
+  assert.equal(formatLimits([row('quarterly', 'quarter', 79)], now)[0].level, 'warn');
+});
+
+test('the server listing no limits says so; a cache from an older cc-remote falls back to the fixed windows', () => {
+  assert.deepEqual(limitRows({ source: 'server', rows: [] }), []);
+  assert.equal(formatLimitStatus(formatLimits([], now)).text, '远程 Claude：无套餐限额');
+  assert.equal(limitRows(undefined), undefined);
+  assert.equal(limitRows({ source: 'windows', rows: [] }), undefined);
+  assert.equal(limitRows({ source: 'mystery', rows: [row('weekly_all', 'weekly', 1)] }), undefined);
+  // Malformed rows are dropped, not shown.
+  assert.deepEqual(limitRows({ source: 'server', rows: [row('', 'weekly', 1), row('weekly_all', 'weekly', 101), row('weekly_all', 'weekly', 5)] }).map((r) => r.usedPercent), [5]);
+  assert.equal(rowLabel({ kind: 'weekly_scoped', group: 'weekly' }), '每周 · weekly_scoped');
+});
+
+test('plan rows refresh on their own when old or past a reset, and an empty list by when it was saved', () => {
+  const fresh = [row('weekly_all', 'weekly', 1)];
+  assert.equal(limitsDue({}, fresh, formatLimits(fresh, now), now), false);
+  const aging = [row('weekly_all', 'weekly', 1, { observedAt: new Date(now - 21 * 60_000).toISOString() })];
+  assert.equal(limitsDue({}, aging, formatLimits(aging, now), now), true);
+  const past = [row('weekly_all', 'weekly', 1, { resetsAt: now - 1 })];
+  assert.equal(limitsDue({}, past, formatLimits(past, now), now), true);
+  assert.equal(limitsDue({ observedAt: recent }, [], [], now), false);
+  assert.equal(limitsDue({}, [], [], now), true);
+});
+
+test('the worker shows the plan rows cc-remote saved ahead of the older files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccr-plugin-limits-'));
+  const previousDir = process.env.CC_REMOTE_USAGE_CACHE_DIR;
+  const previousHost = process.env.CC_REMOTE_HOST;
+  process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+  process.env.CC_REMOTE_HOST = 'central';
+  const observedAt = new Date().toISOString();
+  const key = createHash('sha256').update('central').digest('hex').slice(0, 24);
+  writeFileSync(join(dir, `account-usage-v1-${key}.json`), JSON.stringify({ host: 'central', observedAt, sevenDay: { usedPercent: 1, resetsAt: null, observedAt } }), { mode: 0o600 });
+  writeFileSync(join(dir, `limits-usage-v1-${key}.json`), JSON.stringify({ host: 'central', observedAt, source: 'server', rows: [
+    { kind: 'weekly_all', group: 'weekly', usedPercent: 1, resetsAt: null, observedAt, severity: 'normal' },
+    { kind: 'weekly_scoped', group: 'weekly', scope: 'Fable', usedPercent: 2, resetsAt: null, observedAt, severity: 'normal', active: true },
+  ] }), { mode: 0o600 });
+  try {
+    const published = new Promise((resolve) => activate({ host: { call: async (_method, value) => resolve(value) } }));
+    assert.equal((await published).text, '远程 Claude Fable 2%');
+  } finally {
+    deactivate();
+    if (previousDir === undefined) delete process.env.CC_REMOTE_USAGE_CACHE_DIR; else process.env.CC_REMOTE_USAGE_CACHE_DIR = previousDir;
+    if (previousHost === undefined) delete process.env.CC_REMOTE_HOST; else process.env.CC_REMOTE_HOST = previousHost;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('offers a newer cc-remote build only while it is about the installed one', async () => {

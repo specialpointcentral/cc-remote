@@ -14,7 +14,10 @@ import { cacheDir, versionCache } from "../src/version";
  */
 type Worker = {
   cacheRoot(): string;
-  readCache(dir: string, host: string): { account?: any; model?: any; session?: any };
+  readCache(dir: string, host: string): { account?: any; model?: any; session?: any; limits?: any };
+  limitRows(limits: unknown): any[] | undefined;
+  formatLimits(rows: any[], now?: number): any[];
+  formatLimitStatus(rows: any[], update?: unknown): { text: string };
   readUpdate(dir: string, home: string): { current: string; latest: string } | null;
 };
 const worker: Worker = await import(join(import.meta.dir, "..", "orca-usage-plugin", "src", "worker.mjs"));
@@ -47,7 +50,26 @@ describe("the usage plugin and cc-remote", () => {
     expect(read.account).toMatchObject({ host: "host-a", fiveHour: { usedPercent: 32 }, sevenDay: { usedPercent: 71, resetsAt: null } });
     expect(read.model).toMatchObject({ host: "host-a", models: [{ name: "Fable", usedPercent: 42 }] });
     expect(read.session).toMatchObject({ host: "host-a", sessionId: "s1", totals: { input: 2, output: 4, cacheRead: 6, cacheWrite: 8 } });
-    expect(worker.readCache(worker.cacheRoot(), "host-b")).toEqual({ account: undefined, model: undefined, session: undefined });
+    expect(worker.readCache(worker.cacheRoot(), "host-b")).toEqual({ account: undefined, model: undefined, session: undefined, limits: undefined });
+  });
+
+  test("the plugin reads and shows the plan rows cc-remote saves, the server's headline on the status bar", () => {
+    process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+    usage.rememberFetchedUsage("host-a", {
+      five_hour: null,
+      seven_day: { utilization: 1, resets_at: "2026-12-10T14:00:00Z" },
+      limits: [
+        { kind: "weekly_all", group: "weekly", percent: 1, resets_at: "2026-12-10T14:00:00Z", severity: "normal", is_active: false, scope: null },
+        { kind: "weekly_scoped", group: "weekly", percent: 2, resets_at: "2026-12-10T14:00:00Z", severity: "normal", is_active: true, scope: { model: { display_name: "Fable" } } },
+      ],
+    });
+    // A session's event then moves the weekly row, as cc-remote sees it while chats run.
+    usage.rememberAccountUsage("host-a", { type: "rate_limit_event", rate_limit_info: { rateLimitType: "seven_day", utilization: 0.03, status: "allowed" } });
+    const read = worker.readCache(worker.cacheRoot(), "host-a");
+    const rows = worker.limitRows(read.limits)!;
+    const shown = worker.formatLimits(rows);
+    expect(shown.map((r: any) => [r.label, r.used])).toEqual([["每周 · 全部模型", 3], ["每周 · Fable", 2]]);
+    expect(worker.formatLimitStatus(shown).text).toBe("远程 Claude Fable 2%");
   });
 
   test("agree on the update to offer: one found for the installed version, none once it has switched", () => {

@@ -60,6 +60,63 @@ export function formatPanel(account, modelLimits, now = Date.now()) {
 
 const TONE = { ok: 'neutral', warn: 'warning', high: 'danger' };
 
+/** The server's grading of a row, as the bar colours: the plugin doesn't grade the server's rows itself. */
+const SEVERITY_LEVEL = { normal: 'ok', warning: 'warn', critical: 'high', error: 'high' };
+/** A group's window length, for pace colours of rows that came without the server's grading. */
+const GROUP_WINDOW = { session: FIVE_HOURS, weekly: WEEK };
+const GROUP_LABEL = { session: '会话', weekly: '每周' };
+
+const validRow = (r) => validWindow(r) && typeof r.kind === 'string' && r.kind && typeof r.group === 'string' && r.group;
+
+/**
+ * The plan's rows cc-remote saved (src/usage.ts LimitRow), when it saved any: the server's, or ones
+ * it made from the older fixed windows. Undefined for a cache an older cc-remote wrote: then the
+ * fixed windows show, as before.
+ */
+export function limitRows(limits) {
+  if (!limits || !Array.isArray(limits.rows) || (limits.source !== 'server' && limits.source !== 'windows')) return undefined;
+  const rows = limits.rows.filter(validRow);
+  // Made from fixed windows and none there: nothing better than the older files.
+  return limits.source === 'server' || rows.length ? rows : undefined;
+}
+
+/** A row's name in the popover: its kind for the two every plan names, else its group and scope, or the kind as it is. */
+export function rowLabel(row) {
+  if (!row.scope && row.kind === 'session') return '5 小时会话';
+  if (!row.scope && row.kind === 'weekly_all') return '每周 · 全部模型';
+  return `${GROUP_LABEL[row.group] ?? row.group} · ${row.scope ?? row.kind}`;
+}
+
+/** Its short name on the status bar, which names no row for the five-hour session. */
+const shortLabel = (row) => (!row.scope && row.kind === 'session' ? '' : row.scope ?? (row.kind === 'weekly_all' ? '每周' : rowLabel(row)));
+
+/**
+ * The popover's rows: the plan's own, in the server's order, each coloured by the server's grading,
+ * or by pace when cc-remote made the row from a fixed window and there is none.
+ */
+export function formatLimits(rows, now = Date.now()) {
+  return rows.map((row) => {
+    const stale = now - Date.parse(row.observedAt) > MAX_AGE || (typeof row.resetsAt === 'number' && row.resetsAt <= now);
+    const windowMs = GROUP_WINDOW[row.group];
+    const level = SEVERITY_LEVEL[row.severity] ?? paceLevel(row.usedPercent, windowMs ? row.resetsAt : null, windowMs ?? WEEK, now);
+    return { label: rowLabel(row), short: shortLabel(row), used: row.usedPercent, remaining: remainingTime(row.resetsAt, now), stale, level, active: row.active === true };
+  });
+}
+
+const RANK = { high: 3, warn: 2, ok: 1 };
+
+/**
+ * The status-bar item for the plan's rows: the server's headline row; without one, the row most in
+ * trouble, then the most used. Its tone and staleness are that row's alone.
+ */
+export function formatLimitStatus(rows, update = null) {
+  const cue = update ? { icon: 'download', tooltip: '点击查看远程 Claude 用量 · cc-remote 可更新' } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
+  if (!rows.length) return { id: 'remote-usage', text: '远程 Claude：无套餐限额', ...cue, tone: 'neutral' };
+  const shown = rows.find((r) => r.active) ?? [...rows].sort((a, b) => (RANK[b.level] ?? 0) - (RANK[a.level] ?? 0) || b.used - a.used)[0];
+  const text = `远程 Claude ${shown.short ? `${shown.short} ` : ''}${shown.used}%${shown.stale ? '（过期）' : ''}`;
+  return { id: 'remote-usage', text, ...cue, tone: TONE[shown.level] };
+}
+
 /**
  * The status-bar item, labelled remote, apart from Orca's local Claude account: the five-hour row
  * (else the seven-day one), stale and coloured by that row alone, not by limits it doesn't show.
@@ -95,6 +152,12 @@ export function refreshDue(account, modelLimits, rows, now = Date.now()) {
   return !observed.length || now - Math.min(...observed) > AUTO_AGE || rows.some((row) => row.stale);
 }
 
+/** The same for the plan's rows; an account the server lists no limits for goes by when that was saved. */
+export function limitsDue(limits, saved, shown, now = Date.now()) {
+  const observed = saved.length ? saved.map((r) => Date.parse(r.observedAt)) : [Date.parse(limits?.observedAt)].filter(Number.isFinite);
+  return !observed.length || now - Math.min(...observed) > AUTO_AGE || shown.some((row) => row.stale);
+}
+
 /** cc-remote's cache folder, found as cc-remote finds it (src/version.ts): test/plugin-contract.test.ts checks they agree. */
 export function cacheRoot() {
   if (process.env.CC_REMOTE_USAGE_CACHE_DIR) return process.env.CC_REMOTE_USAGE_CACHE_DIR;
@@ -120,7 +183,7 @@ export function readCache(dir, host) {
       return data?.host === host ? data : undefined;
     } catch { return undefined; /* None yet, or not ours. */ }
   };
-  return { account: read('account'), model: read('model'), session: read('session') };
+  return { account: read('account'), model: read('model'), session: read('session'), limits: read('limits') };
 }
 
 /** Compile the macOS view from this approved plugin's source into a private cache. */
@@ -194,10 +257,12 @@ export default function activate(orca) {
   const refresh = coalesce(async () => {
     try {
       const host = hostName();
-      const { account, model, session } = readCache(dir, host);
-      const rows = formatPanel(account, model);
+      const { account, model, session, limits } = readCache(dir, host);
+      // The plan's own rows when cc-remote saved them, else the fixed windows an older one saved.
+      const planRows = limitRows(limits);
+      const rows = planRows ? formatLimits(planRows) : formatPanel(account, model);
       const available = readUpdate(dir);
-      const status = formatStatus(rows, available);
+      const status = planRows ? formatLimitStatus(rows, available) : formatStatus(rows, available);
       const update = available || updating.state !== 'idle' ? { current: available?.current ?? '', latest: available?.latest ?? '', ...updating } : null;
       popoverState = { rows, tokens: session?.totals ?? null, querying, queryFailed, host, update };
       // Apart: the popover's countdowns change every minute, the status bar's text rarely.
@@ -212,7 +277,8 @@ export default function activate(orca) {
         lastPopover = popoverText;
       }
       // Sessions update the main windows only while they run, and model limits not at all.
-      if (host && refreshDue(account, model, rows)) fetchRemote(queryFailed ? FAILED_GAP : AUTO_AGE);
+      const due = planRows ? limitsDue(limits, planRows, rows) : refreshDue(account, model, rows);
+      if (host && due) fetchRemote(queryFailed ? FAILED_GAP : AUTO_AGE);
     } catch (e) { console.error('Remote Claude usage status:', e.message); }
   });
   /** Runs `cc-remote usage`, which saves what it gets, unless one ran less than `minGap` ago. */

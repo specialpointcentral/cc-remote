@@ -101,7 +101,7 @@ describe("session usage", () => {
       if (previous === undefined) delete Bun.env.CC_REMOTE_SSH; else Bun.env.CC_REMOTE_SSH = previous;
     }
     const key = new Bun.CryptoHasher("sha256").update("host-a").digest("hex").slice(0, 24);
-    expect(readdirSync(dir)).toEqual([`account-usage-v1-${key}.json`]);
+    expect(readdirSync(dir).sort()).toEqual([`account-usage-v1-${key}.json`, `limits-usage-v1-${key}.json`]);
   });
 
   test("a failed query shows the saved windows, each with when it was observed", () => {
@@ -114,10 +114,106 @@ describe("session usage", () => {
     expect(fromCache?.models?.map((m) => [m.name, m.usedPercent])).toEqual([["Fable", 42]]);
     const view = usage.renderUsage("host-a", fromCache, undefined, true);
     expect(view).toContain("saved values");
-    expect(view).toMatch(/5-hour: 15% used, observed \d{4}-/);
+    expect(view).toMatch(/Session \(5-hour\): 15% used, observed \d{4}-/);
     expect(view).toMatch(/Fable: 42% used, observed \d{4}-/);
-    expect(view).toContain("7-day: unavailable");
+    // A window the account doesn't have is left out, not listed as unavailable.
+    expect(view).not.toContain("7-day");
+    expect(view).not.toContain("unavailable");
     expect(usage.savedUsage("host-b")).toBeUndefined();
+  });
+
+  /** An account with no five-hour window, as one answered on 2026-12-03 (its usage numbers only). */
+  const WEEKLY_ONLY = {
+    five_hour: null,
+    seven_day: { utilization: 1, resets_at: "2026-12-10T13:59:59.504876+00:00" },
+    seven_day_opus: null,
+    seven_day_sonnet: null,
+    model_scoped: [{ display_name: "Fable", utilization: 2, resets_at: "2026-12-10T13:59:59.505022+00:00" }],
+    extra_usage: { is_enabled: false, utilization: null },
+    limits: [
+      { kind: "weekly_all", group: "weekly", percent: 1, resets_at: "2026-12-10T13:59:59.504876+00:00", severity: "normal", is_active: false, scope: null },
+      { kind: "weekly_scoped", group: "weekly", percent: 2, resets_at: "2026-12-10T13:59:59.505022+00:00", severity: "normal", is_active: true,
+        scope: { model: { display_name: "Fable", id: null }, surface: null } },
+    ],
+  };
+
+  test("saves the plan's own rows, in the server's order: an account without a five-hour window shows none", () => {
+    const fetched = usage.rememberFetchedUsage("host-a", WEEKLY_ONLY);
+    expect(saved("limits")).toMatchObject({ host: "host-a", source: "server", rows: [
+      { kind: "weekly_all", group: "weekly", usedPercent: 1, resetsAt: Date.parse("2026-12-10T13:59:59.504876+00:00"), severity: "normal" },
+      { kind: "weekly_scoped", group: "weekly", scope: "Fable", usedPercent: 2, severity: "normal", active: true },
+    ] });
+    expect(saved("limits").rows[0].active).toBeUndefined();
+    const view = usage.renderUsage("host-a", fetched, undefined);
+    expect(view).toContain("Weekly:\n  All models: 1% used, resets 2026-12-10T13:59:59.504Z\n  Fable: 2% used, resets 2026-12-10T13:59:59.505Z (headline)");
+    expect(view).not.toMatch(/5-hour|Session/);
+    expect(view).not.toContain("Extra usage");
+    // The older files stay as they were, for an older plugin.
+    expect(saved("account")).toMatchObject({ sevenDay: { usedPercent: 1 } });
+    expect(saved("account").fiveHour).toBeUndefined();
+  });
+
+  test("a query without a five-hour window clears one saved earlier, so an older plugin stops showing it", () => {
+    // A five-hour value from long ago, as an event once left it.
+    usage.rememberAccountUsage("host-a", { type: "rate_limit_event", rate_limit_info: { rateLimitType: "five_hour", utilization: 0.1 } });
+    expect(usage.lastAccountUsage("host-a")?.fiveHour?.usedPercent).toBe(10);
+    usage.rememberFetchedUsage("host-a", WEEKLY_ONLY);
+    expect(usage.lastAccountUsage("host-a")).toMatchObject({ sevenDay: { usedPercent: 1 } });
+    expect(usage.lastAccountUsage("host-a")?.fiveHour).toBeUndefined();
+    // A reply that isn't a report leaves what was saved alone.
+    expect(() => usage.rememberFetchedUsage("host-a", undefined)).toThrow();
+    expect(usage.lastAccountUsage("host-a")).toMatchObject({ sevenDay: { usedPercent: 1 } });
+    expect(usage.savedLimits("host-a")?.rows.length).toBe(2);
+  });
+
+  test("keeps rows of kinds it doesn't know, and a server that lists none is told apart from an older one", () => {
+    usage.rememberFetchedUsage("host-a", { limits: [
+      { kind: "session", group: "session", percent: 64, resets_at: "2026-12-04T05:00:00Z", severity: "warning", is_active: true },
+      { kind: "monthly_spend", group: "monthly", percent: 30, resets_at: null, severity: "normal", scope: { surface: { display_name: "Claude Code" } } },
+      { kind: "", group: "x", percent: 1 }, { kind: "broken", group: "weekly", percent: 140 },
+    ], extra_usage: { is_enabled: true, utilization: 12.5 } });
+    const limits = usage.savedLimits("host-a")!;
+    expect(limits.rows.map((r) => [r.kind, r.group, r.scope, r.severity])).toEqual([["session", "session", undefined, "warning"], ["monthly_spend", "monthly", "Claude Code", "normal"]]);
+    const view = usage.renderUsage("host-a", usage.rememberFetchedUsage("host-a", { limits: [{ kind: "session", group: "session", percent: 64, resets_at: null, severity: "critical" }], extra_usage: { is_enabled: true, utilization: 12.5 } }), undefined);
+    expect(view).toContain("Session:\n  Session (5-hour): 64% used [critical]");
+    expect(view).toContain("Extra usage: 12.5% of the monthly limit");
+    usage.rememberFetchedUsage("host-a", { limits: [] });
+    expect(usage.savedLimits("host-a")).toEqual({ source: "server", rows: [] });
+    expect(usage.renderUsage("host-a", usage.savedUsage("host-a"), undefined)).toContain("Plan limits: none listed for this account");
+  });
+
+  test("without the server's rows, makes them from the fixed windows: session, weekly, then each model's", () => {
+    usage.rememberFetchedUsage("host-a", {
+      five_hour: { utilization: 24, resets_at: null },
+      seven_day: { utilization: 13, resets_at: null },
+      seven_day_opus: { utilization: 40, resets_at: null },
+      model_scoped: [{ display_name: "Fable", utilization: 42, resets_at: null }],
+    });
+    const limits = usage.savedLimits("host-a")!;
+    expect(limits.source).toBe("windows");
+    expect(limits.rows.map((r) => [r.kind, r.scope ?? null, r.usedPercent, r.severity ?? null, r.active ?? null])).toEqual([
+      ["session", null, 24, null, null], ["weekly_all", null, 13, null, null], ["weekly_scoped", "Fable", 42, null, null], ["weekly_scoped", "Opus", 40, null, null],
+    ]);
+  });
+
+  test("a session's events bring the rows they name up to date, with the server's grading, and add none", () => {
+    // No rows saved yet: events alone never make a plan's list.
+    usage.rememberAccountUsage("host-a", { type: "rate_limit_event", rate_limit_info: { rateLimitType: "seven_day", utilization: 0.5, status: "allowed" } });
+    expect(usage.savedLimits("host-a")).toBeUndefined();
+    usage.rememberFetchedUsage("host-a", WEEKLY_ONLY);
+    usage.rememberAccountUsage("host-a", { type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", unifiedWindows: {
+      seven_day: { utilization: 0.81, resetsAt: 1796911200, status: "allowed_warning" },
+      five_hour: { utilization: 0.3, resetsAt: 1796000000, status: "allowed" },
+    } } });
+    const rows = usage.savedLimits("host-a")!.rows;
+    expect(rows.map((r) => [r.kind, r.usedPercent, r.severity, r.resetsAt])).toEqual([
+      ["weekly_all", 81, "warning", 1796911200_000],
+      ["weekly_scoped", 2, "normal", Date.parse("2026-12-10T13:59:59.505022+00:00")],
+    ]);
+    // The account has no session row, so the five-hour window adds none; the headline stays the server's.
+    expect(rows.find((r) => r.active)?.scope).toBe("Fable");
+    usage.rememberAccountUsage("host-a", { type: "rate_limit_event", rate_limit_info: { rateLimitType: "seven_day", utilization: 0.9, status: "rejected" } });
+    expect(usage.savedLimits("host-a")!.rows[0]).toMatchObject({ usedPercent: 90, severity: "critical" });
   });
 
   test("a login with no plan limits is a failed query, not an empty answer", () => {

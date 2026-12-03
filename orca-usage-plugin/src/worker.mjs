@@ -44,15 +44,15 @@ export function paceLevel(used, resetsAt, windowMs, now = Date.now()) {
   return used >= 80 ? 'high' : used >= 50 ? 'warn' : 'ok';
 }
 
-/** The popover's rows: 5 hours, 7 days, Fable, then any other model limit. */
+/** The popover's rows from an older cc-remote's cache: 5 hours, 7 days, Fable, then any other model limit, of those it has a value for. */
 export function formatPanel(account, modelLimits, now = Date.now()) {
   const models = Array.isArray(modelLimits?.models) ? modelLimits.models.filter((m) => typeof m?.name === 'string') : [];
   const isFable = (m) => m.name.toLowerCase() === 'fable';
   return [
     ['5 小时', account?.fiveHour, FIVE_HOURS], ['7 天', account?.sevenDay, WEEK], ['Fable', models.find(isFable), WEEK],
     ...models.filter((m) => !isFable(m)).map((m) => [m.name, m, WEEK]),
-  ].map(([label, w, windowMs]) => {
-    if (!validWindow(w)) return { label, used: null, remaining: null, stale: false, level: null };
+  // A window with no value (the account lacks it, or it hasn't been seen yet) isn't listed at all.
+  ].filter(([, w]) => validWindow(w)).map(([label, w, windowMs]) => {
     const stale = now - Date.parse(w.observedAt) > MAX_AGE || (typeof w.resetsAt === 'number' && w.resetsAt <= now);
     return { label, used: w.usedPercent, remaining: remainingTime(w.resetsAt, now), stale, level: paceLevel(w.usedPercent, w.resetsAt, windowMs, now) };
   });
@@ -111,7 +111,8 @@ const RANK = { high: 3, warn: 2, ok: 1 };
  */
 export function formatLimitStatus(rows, update = null) {
   const cue = update ? { icon: 'download', tooltip: '点击查看远程 Claude 用量 · cc-remote 可更新' } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
-  if (!rows.length) return { id: 'remote-usage', text: '远程 Claude：无套餐限额', ...cue, tone: 'neutral' };
+  // No limits to show: no number and no placeholder, the item stays only to open the popover.
+  if (!rows.length) return { id: 'remote-usage', text: '远程 Claude', ...cue, tone: 'neutral' };
   const shown = rows.find((r) => r.active) ?? [...rows].sort((a, b) => (RANK[b.level] ?? 0) - (RANK[a.level] ?? 0) || b.used - a.used)[0];
   const text = `远程 Claude ${shown.short ? `${shown.short} ` : ''}${shown.used}%${shown.stale ? '（过期）' : ''}`;
   return { id: 'remote-usage', text, ...cue, tone: TONE[shown.level] };
@@ -122,11 +123,11 @@ export function formatLimitStatus(rows, update = null) {
  * (else the seven-day one), stale and coloured by that row alone, not by limits it doesn't show.
  */
 export function formatStatus(rows, update = null) {
-  const [five, seven] = rows;
-  const shown = five.used !== null ? five : seven;
+  const seven = rows.find((r) => r.label === '7 天');
+  const shown = rows.find((r) => r.label === '5 小时') ?? seven;
   // A newer cc-remote is a quiet cue on the item: its icon and tooltip, the popover has the button.
   const cue = update ? { icon: 'download', tooltip: '点击查看远程 Claude 用量 · cc-remote 可更新' } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
-  if (shown.used === null) return { id: 'remote-usage', text: '远程 Claude：等待数据', ...cue, tone: 'neutral' };
+  if (!shown) return { id: 'remote-usage', text: '远程 Claude：等待数据', ...cue, tone: 'neutral' };
   const text = `远程 Claude ${shown === seven ? '7 天 ' : ''}${shown.used}%${shown.stale ? '（过期）' : ''}`;
   return { id: 'remote-usage', text, ...cue, tone: TONE[shown.level] };
 }

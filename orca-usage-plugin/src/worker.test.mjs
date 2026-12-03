@@ -62,7 +62,10 @@ test('panel shows 5h, 7d and Fable limits with relative reset times', () => {
     { label: 'Fable', used: 42, remaining: '3d 5h' },
   ]);
   assert.ok(rows.every((row) => row.stale === false));
-  assert.equal(formatPanel(account, undefined, now)[2].used, null);
+  // A window without a value isn't listed, rather than listed as having no data.
+  assert.deepEqual(formatPanel(account, undefined, now).map((r) => r.label), ['5 小时', '7 天']);
+  assert.deepEqual(formatPanel({ sevenDay: account.sevenDay }, models, now).map((r) => r.label), ['7 天', 'Fable']);
+  assert.deepEqual(formatPanel(undefined, undefined, now), []);
 });
 
 test('a refresh asked for while one runs runs once more after it, never lost', async () => {
@@ -100,7 +103,7 @@ test('the status bar takes its tone and staleness from the five-hour row alone',
   const account = { fiveHour: { usedPercent: 90, resetsAt: now + 2.5 * 3600_000, observedAt: recent } };
   const models = { models: [{ name: 'Fable', usedPercent: 5, resetsAt: now + 86400_000, observedAt: old }] };
   const rows = formatPanel(account, models, now);
-  assert.equal(rows[2].stale, true);
+  assert.equal(rows.find((r) => r.label === 'Fable').stale, true);
   const status = formatStatus(rows);
   assert.equal(status.text, '远程 Claude 90%');
   assert.equal(status.tone, 'danger');
@@ -175,7 +178,7 @@ test('rows cc-remote made from fixed windows, without grading, colour by pace fo
 
 test('the server listing no limits says so; a cache from an older cc-remote falls back to the fixed windows', () => {
   assert.deepEqual(limitRows({ source: 'server', rows: [] }), []);
-  assert.equal(formatLimitStatus(formatLimits([], now)).text, '远程 Claude：无套餐限额');
+  assert.equal(formatLimitStatus(formatLimits([], now)).text, '远程 Claude');
   assert.equal(limitRows(undefined), undefined);
   assert.equal(limitRows({ source: 'windows', rows: [] }), undefined);
   assert.equal(limitRows({ source: 'mystery', rows: [row('weekly_all', 'weekly', 1)] }), undefined);

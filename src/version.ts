@@ -79,6 +79,21 @@ export function cachedVersion(host: string, now = Date.now()): string | undefine
 }
 
 /**
+ * What the host's claude printed for --version when it was last asked, however long ago: for a
+ * host with a wake hook, which may be stopped, where an app's version probe must not wait on it.
+ * With `anyway`, even when the cache is turned off: for doctor to say what it last saw.
+ */
+export function savedVersion(host: string, anyway = false): string | undefined {
+  if (disabled() && !anyway) return undefined;
+  try {
+    const { format, output } = JSON.parse(readFileSync(file(host), "utf8"));
+    return format === FORMAT && typeof output === "string" && versionNumber(output) ? output : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The host's version for probes that start together, as Orca's two for each new chat do: the
  * first takes the host's lock and asks, the others wait up to `waitMs` for what it remembers, then
  * ask themselves. Without this, two probes on a host with no shared connection yet would each open

@@ -22,7 +22,8 @@ import { WINDOWS } from "./platform";
 import { hostVersion, quote, rsh } from "./ssh";
 import { killAll } from "./tools";
 import { home } from "./tools/util";
-import { tooOld } from "./version";
+import { savedVersion, tooOld } from "./version";
+import { downRecently, wakeArgv, wakeConfig } from "./wake";
 import { type FetchedUsage, lastSessionUsage, rememberFetchedUsage, renderUsage, savedUsage } from "./usage";
 import { remoteUsage } from "./usage-query";
 
@@ -107,10 +108,20 @@ async function doctor(target: string) {
   console.log(`host: ${target} via ${rsh().join(" ")}`);
   // Asked alongside the host, so the source check (local git, silent on failure) adds no wait.
   const latest = refreshUpdateStatus(process.env, { force: true });
+  const wake = wakeConfig(target);
+  if (wake.problem) console.log(`wake hook: not used: ${wake.problem}`);
+  else if (wake.hook) console.log(`wake hook: ${wakeArgv(wake.hook, target).join(" ")} (waits up to ${wake.hook.wait}s; run for a message when ${target} can't be reached)`);
   // Always asked live; what it finds is what session starts go by for the next while.
-  const out = (await hostVersion(target, true)) ?? fail(`could not run claude on ${target}`);
-  console.log(`remote claude: ${out}`);
-  const problem = tooOld(target, out);
+  let out = await hostVersion(target, true);
+  // A host with a wake hook may be stopped on purpose, and doctor doesn't start it: what it said last stands.
+  const saved = !out && wake.hook && downRecently(target) ? savedVersion(target, true) : undefined;
+  if (saved) {
+    console.log(`remote claude: ${saved} (as last seen: ${target} is not reachable, probably stopped; doctor doesn't start it)`);
+    out = saved;
+  }
+  if (!out) fail(`could not run claude on ${target}`);
+  if (!saved) console.log(`remote claude: ${out}`);
+  const problem = tooOld(target, out!);
   if (problem) fail(problem);
   const r = checkRedaction();
   if (r.on) {

@@ -20,7 +20,12 @@ import { type ExecResult, RELAY_PATH, RELAY_SOURCE } from "./relay";
 import { localTranscript } from "./sessions";
 import { quote, REMOTE_PATH } from "./sh";
 import type { Workspace } from "./tools/util";
-import { cachedVersion, rememberVersion, tooOld, versionOnce } from "./version";
+import { cachedHandshake } from "./handshake";
+import { LazyHost } from "./lazy";
+import { detectLang } from "./setup/ui/i18n";
+import { turnShape } from "./turn";
+import { cachedVersion, rememberVersion, savedVersion, tooOld, versionOnce } from "./version";
+import { BACKGROUND_SSH, downRecently, managed, markDown, markUp, START_SSH, wakeConfig } from "./wake";
 
 export { quote, REMOTE_PATH };
 
@@ -134,7 +139,9 @@ function plainCommand(args: string[], env: Record<string, string>, cwd: string |
   let start = `${REMOTE_PATH} exec ${claude}`;
   if (relay) {
     const session = relay.sessionId ? ` --session ${quote(relay.sessionId)}` : "";
-    const options = `${relay.id}${session} --grace ${relay.grace} --idle ${relay.idle}`;
+    // The language of what the relay says itself, such as a turn the host refuses as it shuts down.
+    const lang = detectLang(process.env) === "zh" ? " --lang zh" : "";
+    const options = `${relay.id}${session} --grace ${relay.grace} --idle ${relay.idle}${lang}`;
     start = `if [ -n "$py" ]; then ${REMOTE_PATH} exec "$py" -S "$HOME"/${quote(RELAY_PATH)} run ${options} -- ${claude}; else ${start}; fi`;
   }
   return `${cwd === undefined ? "" : `${enter(cwd)} && `}${check ? `${check} && ` : ""}${start}`;
@@ -195,15 +202,22 @@ export function runRemote(host: string, args: string[], cwd: string): Promise<nu
  * else asked over ssh and cached. Undefined when claude can't be run there.
  */
 export async function hostVersion(host: string, live = false): Promise<string | undefined> {
+  // A host with a wake hook may be stopped on purpose: the ask gives up quickly, and never starts it.
+  const background = managed(host);
   const ask = async () => {
-    const proc = Bun.spawn([...rsh(), "-T", host, `${REMOTE_PATH} claude --version`], { stdout: "pipe", stderr: "inherit", stdin: "ignore", env: process.env });
+    if (background && !live && downRecently(host)) return undefined;
+    const proc = Bun.spawn([...rsh(true, background ? BACKGROUND_SSH : []), "-T", host, `${REMOTE_PATH} claude --version`], { stdout: "pipe", stderr: "inherit", stdin: "ignore", env: process.env });
     const out = (await new Response(proc.stdout).text()).trim();
-    if ((await proc.exited) !== 0 || !out) return undefined;
+    const code = await proc.exited;
+    if (background && code === 255) markDown(host);
+    if (code !== 0 || !out) return undefined;
+    if (background) markUp(host);
     rememberVersion(host, out);
     return out;
   };
   if (live) return ask();
-  return cachedVersion(host) ?? versionOnce(host, ask);
+  // There, what the host said last stands until a session start finds otherwise (versionCheck).
+  return cachedVersion(host) ?? (background ? savedVersion(host) : undefined) ?? versionOnce(host, ask);
 }
 
 /** A flag's value, written either as `--flag value` or as `--flag=value`, the SDK's usual form. */
@@ -340,7 +354,8 @@ export function launch(
   const start: RelayStart | undefined = relayed ? { id: nonce.replaceAll("-", "").slice(0, 20), sessionId, grace, idle: timeout + 15 } : undefined;
   const check = checkScript(needs, !project.files.length, tokens, version.ask, start?.sessionId);
   const command = remoteCommand(teamsOff(args, cwd, hostHooks), { ...env, ...NO_TEAMS }, cwd, check, start);
-  const ssh = (shared: boolean) => [...rsh(shared), "-T", host];
+  const connect = managed(host) ? START_SSH : [];
+  const ssh = (shared: boolean) => [...rsh(shared, connect), "-T", host];
   const attach = `cc-remote-v1-attach-${nonce}`;
   const relay: RelayPlan | undefined = start && {
     // A connection of its own each time, which a stale shared one can't hold up, and which fails
@@ -402,7 +417,20 @@ function redactedTrees(cwd: string): ReturnType<typeof projectTrees> {
 }
 
 /** The host process where the proxy expects a ChildProcess: it uses only what both offer. */
-export const asChild = (host: HostProcess) => host as unknown as ChildProcess;
+export const asChild = (host: HostProcess | LazyHost) => host as unknown as ChildProcess;
+
+/**
+ * A session's claude on the host: started at once by `start` (launch()), as always, unless the
+ * host has a wake hook and this is a stream session. Then claude starts when the first message
+ * needs it, and a stopped host is woken for that message (lazy.ts); until the host has answered
+ * one session's handshake, so there is one to remember, the session still connects as it opens.
+ */
+export function hostSession(host: string, cwd: string, args: string[], env: Record<string, string | undefined>, start: () => HostProcess, signal?: AbortSignal): HostProcess | LazyHost {
+  const { hook } = wakeConfig(host);
+  if (!hook || argument(args, "--input-format") !== "stream-json") return start();
+  const eager = !cachedHandshake(host, cwd, "initialize");
+  return new LazyHost({ host, cwd, start, hook, eager, signal, shape: turnShape(args, env, grantsSession(args)) });
+}
 
 /**
  * Hands what a launch found about the host's folders to the local tools of the session in `ws`,
@@ -431,7 +459,8 @@ export function spawner(host: string, cwd: string, env: Record<string, string>, 
     const hooks = argument(options.args, "--input-format") === "stream-json" ? sessionHooks(cwd, options.args, ws) : undefined;
     // Plugins are local paths: the host gets copies, as under `cc-remote claude`.
     const plugins = hostPlugins(options.args, cwd);
-    const child = launch(host, cwd, plugins.args, { ...added, ...env }, plugins.uploads, options.signal, tellTools(host, ws), hooks?.host);
+    const claudeEnv = { ...added, ...env };
+    const child = hostSession(host, cwd, plugins.args, claudeEnv, () => launch(host, cwd, plugins.args, claudeEnv, plugins.uploads, options.signal, tellTools(host, ws), hooks?.host), options.signal);
     const mode = argument(options.args, "--permission-mode") ?? "default";
     return proxy(asChild(child), { host, cwd, hostDir: hostDir(cwd), mode, ws, sessionId: grantsSession(options.args), hooks });
   };

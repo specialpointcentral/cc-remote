@@ -199,6 +199,8 @@ export class HostProcess extends EventEmitter {
   killed = false;
   /** How many ssh processes this start ran, for tests and diagnostics. */
   channels = 0;
+  /** What the last start printed when it ended before claude came up: why it failed. */
+  failure = "";
   private current?: ChildProcess;
   private stopping = false;
   private started = false;
@@ -237,6 +239,11 @@ export class HostProcess extends EventEmitter {
   /** The pid of the ssh that carries the relay now, for tests and diagnostics. */
   get link(): number | undefined {
     return this.conn?.pid;
+  }
+
+  /** Whether claude came up on the host: the "ready" event has been emitted. */
+  get up(): boolean {
+    return this.started;
   }
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
@@ -309,6 +316,7 @@ export class HostProcess extends EventEmitter {
         return this.finish(up.code ?? 1, up.signal);
       }
       process.stderr.write(r.held);
+      this.failure = r.held;
       if (r.missing?.length) process.stderr.write("cc-remote: the host still lacks what was just copied to it\n");
       return this.finish(r.code, r.signal);
     }
@@ -377,6 +385,7 @@ export class HostProcess extends EventEmitter {
         up = this.started = true;
         errors.flush();
         process.stderr.write(held);
+        this.emit("ready");
         if (relay) {
           this.startRelay(child, pending);
           return settle({ kind: "started" });

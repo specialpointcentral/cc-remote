@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { WINDOWS } from "./platform";
 import { remoteCommand, rsh, runRemote } from "./ssh";
 import { cacheFolder } from "./version";
+import { BACKGROUND_SSH, downRecently, managed, markDown, markUp } from "./wake";
 
 /**
  * `claude auth status`, remembered per host for a minute. claude-agent-acp asks for it through the
@@ -53,14 +54,23 @@ export function cachedAuth(host: string, args: string[], now = Date.now()): Entr
   return fresh && typeof hit.out === "string" && typeof hit.code === "number" ? hit : undefined;
 }
 
+/** The host's last answer to these arguments, however old: for a managed host that can't be reached. */
+export function savedAuth(host: string, args: string[]): Entry | undefined {
+  const hit = entries(host)[JSON.stringify(args)];
+  return typeof hit?.at === "number" && typeof hit.out === "string" && typeof hit.code === "number" ? hit : undefined;
+}
+
+/** Answers kept per host, the most recent ones: a stale one is still what a stopped host last said. */
+const KEPT = 20;
+
 /** Remembers an answer; the file is private, and replaced in one rename. One that can't be written is no cache. */
 export function rememberAuth(host: string, args: string[], out: string, code: number, now = Date.now()) {
   try {
     mkdirSync(folder(), { recursive: true, mode: 0o700 });
-    const fresh = Object.entries(entries(host)).filter(([, e]) => now - e.at < authCache.ttlMs);
+    const kept = Object.entries(entries(host)).sort(([, a], [, b]) => b.at - a.at).slice(0, KEPT - 1);
     const path = file(host);
     const temp = `${path}.${process.pid}`;
-    const all = { ...Object.fromEntries(fresh), [JSON.stringify(args)]: { out, code, at: now } };
+    const all = { ...Object.fromEntries(kept), [JSON.stringify(args)]: { out, code, at: now } };
     writeFileSync(temp, JSON.stringify({ format: FORMAT, entries: all }), { mode: 0o600 });
     if (!WINDOWS) chmodSync(temp, 0o600);
     renameSync(temp, path);
@@ -72,7 +82,7 @@ export const forgetAuth = (host: string) => rmSync(file(host), { force: true });
 
 /** Runs claude on the host with stdout captured, stderr passed through and no stdin. */
 function captured(host: string, args: string[], cwd: string): Promise<{ out: string; code: number }> {
-  const [ssh, ...flags] = rsh();
+  const [ssh, ...flags] = rsh(true, managed(host) ? BACKGROUND_SSH : []);
   const child = spawn(ssh!, [...flags, "-T", host, remoteCommand(args, {}, cwd)], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
   let out = "";
   child.stdout!.on("data", (chunk: Buffer) => (out += chunk));
@@ -86,7 +96,7 @@ function captured(host: string, args: string[], cwd: string): Promise<{ out: str
  * The host's answer, asked once for the probes that start together: the first takes the host's
  * lock and asks, the others wait up to `waitMs` for what it remembers, then ask themselves.
  */
-async function probe(host: string, args: string[], cwd: string): Promise<{ out: string; code: number }> {
+async function probe(host: string, args: string[], cwd: string, meanwhile?: () => Entry | undefined): Promise<{ out: string; code: number }> {
   const lock = `${file(host)}.lock`;
   let held = false;
   try {
@@ -98,7 +108,7 @@ async function probe(host: string, args: string[], cwd: string): Promise<{ out: 
   if (!held) {
     for (const until = Date.now() + authCache.waitMs; Date.now() < until;) {
       await Bun.sleep(50);
-      const hit = cachedAuth(host, args);
+      const hit = cachedAuth(host, args) ?? meanwhile?.();
       if (hit) return hit;
       if (!existsSync(lock)) break;
     }
@@ -111,6 +121,26 @@ async function probe(host: string, args: string[], cwd: string): Promise<{ out: 
   } finally {
     if (held) rmSync(lock, { force: true });
   }
+}
+
+/**
+ * The probe, except that a host with a wake hook, which may be stopped on purpose, is never waited
+ * on or started for it: found unreachable (now, or a moment ago), it answers with what it said last.
+ */
+async function managedProbe(host: string, args: string[], cwd: string): Promise<{ out: string; code: number }> {
+  if (!managed(host)) return probe(host, args, cwd);
+  const saved = savedAuth(host, args);
+  if (saved && downRecently(host)) return saved;
+  // The probe that got there first found it unreachable: no need to try again.
+  const answer = await probe(host, args, cwd, () => (saved && downRecently(host) ? saved : undefined));
+  if (answer === saved) return saved;
+  if (answer.code !== 255) {
+    markUp(host);
+    return answer;
+  }
+  markDown(host);
+  if (saved) process.stderr.write(`cc-remote: ${host} is not reachable (it may be stopped); this is what it said last\n`);
+  return saved ?? answer;
 }
 
 /**
@@ -128,7 +158,7 @@ export async function runClaude(host: string, args: string[], cwd: string): Prom
     }
   }
   if (kind !== "status") return runRemote(host, args, cwd);
-  const { out, code } = cachedAuth(host, args) ?? (await probe(host, args, cwd));
+  const { out, code } = cachedAuth(host, args) ?? (await managedProbe(host, args, cwd));
   await new Promise((written) => process.stdout.write(out, written));
   return code;
 }

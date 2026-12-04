@@ -33,6 +33,11 @@ export const TEAMS_OFF = ' [--settings] [{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT
  * - FAKE_CLAUDE_TEE: a file where claude also writes its arguments and stdin, as it received them.
  * - FAKE_SSH_STDIN: a path prefix; each run's stdin, as the host got it, is also kept in
  *   `<prefix>.<pid>`, for what went over the wire.
+ * - FAKE_HOST_STOPPED: a path; while that file exists the host is off, as a stopped cloud
+ *   machine: every connection times out (exit 255). A fake wake hook removes it.
+ * - FAKE_CLAUDE_STREAM: a log file; claude speaks stream-json as the real one does for an SDK
+ *   (test/fake-claude-stream.py): it answers the handshake and setters, and runs each user message
+ *   once, answering `ran: <text>`; the log gets a line for its start, each request and each message.
  *
  * And for setup's checks, all off unless set:
  *
@@ -56,6 +61,7 @@ printf '%s\n' "$*" >> "$FAKE_SSH_LOG"
 all="$*"
 case "$*" in *ControlMaster=no*) shared=;; *ControlMaster=auto*) shared=1;; *) shared=;; esac
 case " $* " in *" -O "*) [ -n "$FAKE_MASTER" ] && exit 0; echo "Control socket connect: No such file or directory" >&2; exit 255;; esac
+if [ -n "$FAKE_HOST_STOPPED" ] && [ -e "$FAKE_HOST_STOPPED" ]; then echo "ssh: connect to host box port 22: Operation timed out" >&2; exit 255; fi
 case "$*" in *ControlPath=none*)
   if [ -n "$FAKE_SSH_DOWN" ]; then echo "ssh: connect to host box port 22: Network is unreachable" >&2; exit 255; fi
   [ -z "$FAKE_SSH_SLOW" ] || sleep "$FAKE_SSH_SLOW";;
@@ -117,6 +123,7 @@ if [ "$1" = --help ] && [ -n "$FAKE_HELP" ]; then
   else echo '  --permission-mode <mode>  (choices: "acceptEdits", "bypassPermissions", "default", "plan")'; fi
   exit 0
 fi
+[ -z "$FAKE_CLAUDE_STREAM" ] || exec python3 "$FAKE_CLAUDE_STREAM_PY" "$@"
 printf 'ARGS'; for a; do printf ' [%s]' "$a"; done; printf '\n'
 printf 'TEAMS=%s\n' "$CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 if [ -n "$FAKE_CLAUDE_MONITOR" ]; then
@@ -140,7 +147,7 @@ exec cat
     home,
     log,
     /** The environment that points cc-remote at this host. */
-    env: { CC_REMOTE_SSH: ssh, FAKE_SSH_LOG: log, FAKE_HOST_HOME: home },
+    env: { CC_REMOTE_SSH: ssh, FAKE_SSH_LOG: log, FAKE_HOST_HOME: home, VM_ON_DEMAND_RUN_DIR: join(home, "no-vm-on-demand"), FAKE_CLAUDE_STREAM_PY: join(import.meta.dir, "fake-claude-stream.py") },
     /** Every ssh run so far, as its argument list joined by spaces. */
     calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : []),
     reset: () => writeFileSync(log, ""),

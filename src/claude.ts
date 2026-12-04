@@ -5,12 +5,13 @@ import { sdkHost } from "./control";
 import { grantsSession } from "./grants";
 import { sessionHooks } from "./hooks";
 import type { HostProcess } from "./host-process";
+import type { LazyHost } from "./lazy";
 import { type Initialize, notAllApplied, readInitialize } from "./initialize";
 import { localMcpServers } from "./mcp";
 import { environment } from "./prompt";
 import { proxy } from "./proxy";
 import { redaction } from "./redact";
-import { argument, asChild, hostDir, hostVersion, launch, runRemote, tellTools } from "./ssh";
+import { argument, asChild, hostDir, hostSession, hostVersion, launch, runRemote, tellTools } from "./ssh";
 import { localTools } from "./tools";
 import { workspace } from "./tools/util";
 import { refreshUpdateStatus } from "./update/notice";
@@ -38,7 +39,7 @@ export function forwardedEnv(env: Record<string, string | undefined>): Record<st
 }
 
 /** Exits with the child's status once everything it wrote has reached our stdout. */
-function exitWith(child: HostProcess, stdout: NodeJS.ReadableStream) {
+function exitWith(child: HostProcess | LazyHost, stdout: NodeJS.ReadableStream) {
   let ended = false;
   let code: number | null | undefined;
   const done = () => { if (ended && code !== undefined) process.exit(code ?? 1); };
@@ -117,7 +118,9 @@ export async function claudeCompat(host: string, argv: string[]): Promise<void> 
   const servers = { ...bridgeAll({ ...local, ...plan.mcpServers }, cwd, closing.signal), cc: localTools(ws) };
   // The hooks of this machine's settings: run here, or by the host claude through its --settings.
   const hooks = sessionHooks(cwd, plan.args, ws);
-  const child = launch(host, cwd, plan.args, { ...env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, plan.uploads, undefined, tellTools(host, ws), hooks.host);
+  const claudeEnv = { ...env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" };
+  // On a host with a wake hook, claude starts with the first message (lazy.ts).
+  const child = hostSession(host, cwd, plan.args, claudeEnv, () => launch(host, cwd, plan.args, claudeEnv, plan.uploads, undefined, tellTools(host, ws), hooks.host));
   // Each Orca chat is a connection: see, in the background, whether the source has a newer build.
   // After the launch, so the check's start (its git processes) doesn't hold up ssh's.
   void refreshUpdateStatus();

@@ -4,10 +4,11 @@
 # Python 3.6 or later, standard library only. cc-remote copies this file to
 # ~/.cc-remote/bin/relay-<hash>.py and runs it with `python3 -S`:
 #
-#   relay run <id> [--session <session id>] [--grace <s>] [--idle <s>] -- <command...>
+#   relay run <id> [--session <session id>] [--grace <s>] [--idle <s>] [--lang en|zh] -- <command...>
 #       Starts a daemon that runs the command (claude) with pipes, in a process group of its own,
 #       and listens on ~/.cc-remote/run/<id>/s; then becomes a bridge between this process's
-#       stdin/stdout (the ssh channel) and that socket.
+#       stdin/stdout (the ssh channel) and that socket. --lang is the language of what the daemon
+#       itself says in claude's place (see below).
 #   relay attach <id>
 #       A bridge to the daemon of an earlier `run`, for a reconnect. Exits with GONE when there
 #       is no such daemon.
@@ -30,11 +31,21 @@
 # acknowledges only what the monitor process keeps up with. claude runs with CC_REMOTE_RUN,
 # CC_REMOTE_PYTHON and CC_REMOTE_RELAY set, which a monitor command finds the daemon by.
 #
+# On a host that vm-on-demand stops when idle ($VM_ON_DEMAND_RUN_DIR, by default /run/vm-on-demand,
+# has a leases/ folder; elsewhere none of this happens), the daemon holds an activity lease while
+# claude has a turn, as vm-on-demand's activity-lease spec says: it takes one before it passes
+# claude a user message, and lets it go once claude's results have answered them, or claude exits.
+# A dropped connection keeps it, since the daemon and claude go on. While the host is shutting
+# down, or when the lease can't be had, claude doesn't get the message: the daemon ends the turn
+# in claude's output instead, with a note in --lang.
+#
 # Kept stable across versions, since a newer cc-remote may reap the daemon of an older one: the
 # run folder's layout (`s`, `pid`, `session`, `host`) and the daemon stopping everything on SIGTERM.
 import errno
+import fcntl
 import json
 import os
+import pwd
 import queue
 import select
 import signal
@@ -81,6 +92,20 @@ RESULTS_KEPT = 32
 RESULT_KEPT_MAX = 64 << 10
 # Where this script is, for the monitor commands claude runs: claude's daemon changes directory.
 SCRIPT = os.path.abspath(__file__)
+
+# How long a lease may wait for host.lock, which the idle shutdown holds only while it decides.
+LEASE_WAIT = 10.0
+# A result that leaves user messages unanswered, then silence this long: claude folded them into
+# the turn it ended, and no more results are coming. CC_REMOTE_RELAY_FOLD_SECONDS is for tests.
+FOLD_WAIT = 60.0
+# What the daemon says in claude's place when the host won't take a lease: while it shuts down,
+# and when the lease fails (%s, why).
+REFUSED = {
+    "en": ("The host is shutting down after being idle, so this message was not run. Send it again in a minute: cc-remote will start the host again.",
+           "cc-remote could not register this turn with the host's idle shutdown service (%s), so this message was not run. Send it again."),
+    "zh": ("主机空闲后正在停机，这条消息没有执行。请稍等一分钟后重新发送，cc-remote 会再次开机。",
+           "cc-remote 无法向主机的空闲停机服务登记这一回合（%s），这条消息没有执行。请重新发送。"),
+}
 
 
 def run_root():
@@ -155,6 +180,103 @@ def connect(path):
         sock.close()
         raise
     return sock
+
+
+def split_lines(held, data):
+    """The whole lines of `held` (a bytearray with a line's start) and `data`, each with its newline; `held` keeps the rest."""
+    lines = []
+    start = 0
+    end = data.find(b"\n")
+    while end >= 0:
+        lines.append(bytes(held) + data[start:end + 1])
+        del held[:]
+        start = end + 1
+        end = data.find(b"\n", start)
+    held += data[start:]
+    return lines
+
+
+def parse(line):
+    """A line of stream-json as an object, or None."""
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def uuid4():
+    # Not the uuid module: on older Pythons importing it may look for libuuid with ctypes.
+    b = bytearray(os.urandom(16))
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    h = bytes(b).hex()
+    return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+
+
+class Refused(Exception):
+    """The host takes no lease: `reason` says why, or is None while the host shuts down."""
+
+    def __init__(self, reason=None):
+        Exception.__init__(self, reason)
+        self.reason = reason
+
+
+def acquire_lease(run_dir, ident, note):
+    """
+    A new lease, as vm-on-demand's activity-lease spec has it: the fd that holds the flock on it,
+    or None on a host without leases/. Raises Refused. The fd is not inheritable (os.open's
+    default), so no child keeps the host up after the daemon lets go.
+    """
+    leases = os.path.join(run_dir, "leases")
+    if not os.path.isdir(leases):
+        return None
+    try:
+        lock = os.open(os.path.join(run_dir, "host.lock"), os.O_RDONLY)
+    except OSError as e:
+        raise Refused("cannot open host.lock: %s" % e.strerror)
+    try:
+        # Shared, so no stop intent can be written until the lease is in place.
+        deadline = time.monotonic() + LEASE_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    raise Refused("cannot lock host.lock: %s" % e.strerror)
+                if time.monotonic() > deadline:
+                    raise Refused("host.lock stayed locked for %d seconds" % LEASE_WAIT)
+                time.sleep(0.05)
+        if os.path.exists(os.path.join(run_dir, "stopping")):
+            raise Refused()
+        base = "relay.%d-%s" % (os.getpid(), os.urandom(6).hex())
+        temp = os.path.join(leases, "." + base + ".tmp")
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as e:
+            raise Refused("cannot create a lease: %s" % e.strerror)
+        try:
+            os.fchmod(fd, 0o644)
+            # Locked before it has its name, so the service never sees it free.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                user = pwd.getpwuid(os.getuid()).pw_name
+            except KeyError:
+                user = ""
+            meta = {"v": 1, "kind": "relay", "id": ident, "pid": os.getpid(), "uid": os.getuid(), "user": user, "started_at": time.time(), "note": note}
+            write_all(fd, (json.dumps(meta) + "\n").encode())
+            os.rename(temp, os.path.join(leases, base + ".lease"))
+        except OSError as e:
+            os.close(fd)
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise Refused("cannot write a lease: %s" % e.strerror)
+        return fd
+    finally:
+        os.close(lock)
 
 
 def bridge(sock):
@@ -249,7 +371,7 @@ class Watch(object):
 
 
 class Daemon(object):
-    def __init__(self, folder, lsock, command, cwd, session, grace, idle):
+    def __init__(self, folder, lsock, command, cwd, session, grace, idle, lang="en"):
         self.folder = folder
         self.lsock = lsock
         self.command = command
@@ -257,6 +379,22 @@ class Daemon(object):
         self.session = session
         self.grace = grace
         self.idle = idle
+        self.lang = lang
+        # The activity lease (see the top), on a host with leases/: `managed` once it was seen.
+        self.run_dir = os.environ.get("VM_ON_DEMAND_RUN_DIR") or "/run/vm-on-demand"
+        self.managed = os.path.isdir(os.path.join(self.run_dir, "leases"))
+        self.lease = None
+        self.turns = 0  # user messages passed to claude under the lease and not yet answered by a result
+        self.fold_at = None
+        try:
+            self.fold_wait = float(os.environ.get("CC_REMOTE_RELAY_FOLD_SECONDS", FOLD_WAIT))
+        except ValueError:
+            self.fold_wait = FOLD_WAIT
+        self.in_line = bytearray()  # the start of a line of claude's input, held until it ends
+        self.out_line = bytearray()  # the same of claude's output, read for its results
+        self.out_newline = True  # whether claude's output so far ends a line
+        self.seen_session = ""
+        self.refused = []  # (user message, what to say) for turns to end in claude's output
         now = time.monotonic()
         self.conn = None
         self.waiting = []  # connections that haven't said hello yet
@@ -356,8 +494,78 @@ class Daemon(object):
                 pass
             self.in_fd = None
         self.in_pending = bytearray()
+        self.in_line = bytearray()
 
-    def read_output(self):
+    def take_input(self, data):
+        """Input for claude: on a host with leases, a line at a time, since a user message needs a lease first."""
+        if not self.in_line and not os.path.isdir(os.path.join(self.run_dir, "leases")):
+            self.in_pending += data
+            return
+        self.managed = True
+        for line in split_lines(self.in_line, data):
+            self.pass_line(line)
+
+    def pass_line(self, line):
+        """A whole line for claude; a user message only under a lease, which the turns before it may hold already."""
+        message = parse(line) if b'"user"' in line else None
+        if message is not None and message.get("type") == "user":
+            if self.lease is None:
+                ident = "session:" + self.session if self.session else "run:" + os.path.basename(self.folder)
+                try:
+                    self.lease = acquire_lease(self.run_dir, ident, "cc-remote turn")
+                except Refused as e:
+                    stopping, failed = REFUSED.get(self.lang, REFUSED["en"])
+                    self.refused.append((message, stopping if e.reason is None else failed % e.reason))
+                    self.end_refused()
+                    return
+            if self.lease is not None:
+                self.turns += 1
+                self.fold_at = None
+        self.in_pending += line
+
+    def release(self):
+        """Lets the lease go: the idle shutdown sees it free, and removes it itself."""
+        self.fold_at = None
+        if self.lease is not None:
+            try:
+                os.close(self.lease)
+            except OSError:
+                pass
+            self.lease = None
+
+    def end_refused(self):
+        """Ends the turns claude didn't get, in its output where a line of its own ends."""
+        while self.refused and self.out_newline:
+            message, text = self.refused.pop(0)
+            self.out_buf += self.refusal(message, text)
+
+    def refusal(self, message, text):
+        """A turn's end as claude writes one, saying `text`: what the SDK and cc-remote take for an answer."""
+        sid = self.seen_session or self.session or message.get("session_id") or ""
+        if not isinstance(sid, str):
+            sid = ""
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        state = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1" in self.command or os.environ.get("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS") == "1"
+        lines = []
+        if state:
+            lines.append({"type": "system", "subtype": "session_state_changed", "state": "running", "uuid": uuid4(), "session_id": sid})
+        if "--replay-user-messages" in self.command:
+            uuid = message.get("uuid")
+            lines.append(dict(message, isReplay=True, session_id=sid, uuid=uuid if isinstance(uuid, str) and uuid else uuid4()))
+        lines.append({
+            "type": "assistant",
+            "message": {"id": "msg_ccr_" + os.urandom(12).hex(), "type": "message", "role": "assistant", "model": "<synthetic>",
+                        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None, "usage": usage},
+            "parent_tool_use_id": None, "session_id": sid, "uuid": uuid4()})
+        lines.append({
+            "type": "result", "subtype": "success", "is_error": False, "duration_ms": 0, "duration_api_ms": 0, "num_turns": 0,
+            "result": text, "stop_reason": "end_turn", "session_id": sid, "total_cost_usd": 0, "usage": usage, "modelUsage": {},
+            "permission_denials": [], "uuid": uuid4()})
+        if state:
+            lines.append({"type": "system", "subtype": "session_state_changed", "state": "idle", "uuid": uuid4(), "session_id": sid})
+        return b"".join(json.dumps(line, separators=(",", ":")).encode() + b"\n" for line in lines)
+
+    def read_output(self, now):
         try:
             data = os.read(self.out_fd, CHUNK)
         except OSError as e:
@@ -366,8 +574,32 @@ class Daemon(object):
             data = b""
         if data:
             self.out_buf += data
+            self.out_newline = data.endswith(b"\n")
+            if self.managed:
+                for line in split_lines(self.out_line, data):
+                    self.saw_output(parse(line), now)
+                if len(self.out_line) > OUT_CAP:
+                    # Too long to be a result; what follows the cut won't parse.
+                    self.out_line = bytearray()
+                self.end_refused()
         else:
             self.end_output()
+
+    def saw_output(self, message, now):
+        """A line of claude's output: results answer user messages, other output shows a turn going on."""
+        kind = message.get("type") if message is not None else None
+        if message is not None and isinstance(message.get("session_id"), str) and message["session_id"]:
+            self.seen_session = message["session_id"]
+        if kind == "result":
+            self.turns = max(0, self.turns - 1)
+            if self.turns == 0:
+                self.release()
+            else:
+                self.fold_at = now + self.fold_wait
+        elif kind != "keep_alive" and not (kind == "system" and message.get("subtype") == "session_state_changed"):
+            # claude is still at a turn, so nothing was folded. The notices it writes when idle,
+            # such as the state change after each result, don't say so.
+            self.fold_at = None
 
     def end_output(self):
         if self.out_fd is not None:
@@ -418,6 +650,10 @@ class Daemon(object):
         self.maybe_close_input()
 
     def maybe_close_input(self):
+        if self.close_at is not None and self.in_recv >= self.close_at and self.in_line:
+            # The input ends inside a line: claude gets that line as it is.
+            line, self.in_line = bytes(self.in_line), bytearray()
+            self.pass_line(line)
         if self.close_at is not None and self.in_recv >= self.close_at and not self.in_pending:
             self.close_input()
 
@@ -425,6 +661,10 @@ class Daemon(object):
         if self.exited_at is None and self.proc.poll() is not None:
             self.exited_at = now
             self.close_input()
+            # Its turns end with it.
+            self.turns = 0
+            self.refused = []
+            self.release()
         if self.exited_at is not None and now - self.exited_at > 2.0:
             # A child of claude's that kept its output open doesn't hold the exit back.
             self.end_output()
@@ -533,7 +773,8 @@ class Daemon(object):
                 return False
             fresh = payload[self.in_recv - value:]
             if fresh and self.in_fd is not None and self.close_at is None:
-                self.in_pending += fresh
+                self.take_input(fresh)
+            # Acknowledged whole, a refused message too: cc-remote must not send it again.
             self.in_recv += len(fresh)
             self.ack_due = True
         elif kind == OUT_ACK:
@@ -703,6 +944,9 @@ class Daemon(object):
         while True:
             now = time.monotonic()
             self.reap(now)
+            if self.fold_at is not None and now >= self.fold_at:
+                self.turns = 0
+                self.release()
             if self.stopping:
                 self.terminate(now)
             if self.terminating and self.kill_at is not None and now >= self.kill_at:
@@ -746,6 +990,8 @@ class Daemon(object):
             timeout = 1.0
             if self.exited_at is not None and self.status is None:
                 timeout = 0.1
+            if self.fold_at is not None:
+                timeout = max(0.0, min(timeout, self.fold_at - now))
             try:
                 readable, writable, _ = select.select(readers, writers, [], timeout)
             except InterruptedError:
@@ -761,7 +1007,7 @@ class Daemon(object):
                         pass
                     self.collect_results()
                 elif item == self.out_fd:
-                    self.read_output()
+                    self.read_output(now)
                 elif item == self.err_fd:
                     self.read_errors()
                 elif isinstance(item, Conn) and (item is self.conn or item in self.waiting or self.watching(item)):
@@ -775,9 +1021,10 @@ class Daemon(object):
                     self.send_watch(item, now)
 
     def finish(self):
-        """Leaves nothing behind: claude's group, the connections, the run folder."""
+        """Leaves nothing behind: claude's group, the connections, the run folder, the lease."""
         if self.status is None or self.terminating:
             self.signal_group(signal.SIGKILL)
+        self.release()
         if self.conn is not None:
             try:
                 self.conn.sock.setblocking(True)
@@ -833,9 +1080,9 @@ def log_crash(folder):
         pass
 
 
-def daemon(folder, lsock, command, cwd, session, grace, idle):
+def daemon(folder, lsock, command, cwd, session, grace, idle, lang):
     close_inherited({lsock.fileno()})
-    d = Daemon(folder, lsock, command, cwd, session, grace, idle)
+    d = Daemon(folder, lsock, command, cwd, session, grace, idle, lang)
     try:
         d.start()
         d.loop()
@@ -854,15 +1101,15 @@ def parse_run(argv):
     head, command = argv[:split], argv[split + 1:]
     if not head or not command:
         raise SystemExit("relay: usage: run <id> [options] -- <command...>")
-    opts = {"session": "", "grace": 1800.0, "idle": 60.0}
+    opts = {"session": "", "grace": 1800.0, "idle": 60.0, "lang": "en"}
     ident = head[0]
     rest = head[1:]
     while rest:
         flag = rest.pop(0)
-        if flag not in ("--session", "--grace", "--idle") or not rest:
+        if flag not in ("--session", "--grace", "--idle", "--lang") or not rest:
             raise SystemExit("relay: unknown option %s" % flag)
         value = rest.pop(0)
-        opts[flag[2:]] = value if flag == "--session" else float(value)
+        opts[flag[2:]] = value if flag in ("--session", "--lang") else float(value)
     if not valid_id(ident):
         raise SystemExit("relay: bad id %r" % ident)
     return ident, opts, command
@@ -888,7 +1135,7 @@ def run(argv):
             os.setsid()
             if os.fork() != 0:
                 os._exit(0)
-            daemon(folder, lsock, command, cwd, opts["session"], opts["grace"], opts["idle"])
+            daemon(folder, lsock, command, cwd, opts["session"], opts["grace"], opts["idle"], opts["lang"])
         finally:
             os._exit(1)
     os.waitpid(pid, 0)

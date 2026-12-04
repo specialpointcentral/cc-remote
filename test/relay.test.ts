@@ -9,6 +9,8 @@ import { processes } from "./processes";
 
 const RELAY = join(import.meta.dir, "..", "src", "relay.py");
 const dir = mkdtempSync(join(tmpdir(), "cc-remote-relay-"));
+// Not a host that vm-on-demand manages, even on one that is: no activity leases (see relay-lease.test.ts).
+const UNMANAGED = join(dir, "no-vm-on-demand");
 afterAll(() => {
   // A case that failed half way may have left a daemon running from one of its homes (one case's
   // is a folder down). Each names its pid in its run folder, and stops what it runs on SIGTERM.
@@ -255,7 +257,7 @@ describe("relay.py", () => {
     });
     let current: ChildProcess | undefined;
     const open = (args: string[]) => {
-      const child = spawn("python3", ["-S", RELAY, ...args], { env: { ...process.env, HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn("python3", ["-S", RELAY, ...args], { env: { ...process.env, VM_ON_DEMAND_RUN_DIR: UNMANAGED, HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
       let stderr = "";
       child.stderr!.on("data", (b) => (stderr += b));
       child.stdout!.on("data", (b: Buffer) => {
@@ -365,7 +367,7 @@ print(" ".join(sorted(found)))
     await h.drop(second);
     expect(h.runs()).toEqual(["b1"]);
     // A run whose stdout is held by us: once its bridge goes, its stdout must reach EOF.
-    const probe = spawn("python3", ["-S", RELAY, "run", "b2", "--grace", "30", "--", "sleep", "30"], { env: { ...process.env, HOME: h.home }, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    const probe = spawn("python3", ["-S", RELAY, "run", "b2", "--grace", "30", "--", "sleep", "30"], { env: { ...process.env, VM_ON_DEMAND_RUN_DIR: UNMANAGED, HOME: h.home }, stdio: ["pipe", "pipe", "pipe", "pipe"] });
     let eofs = 0;
     for (const s of [probe.stdout!, probe.stderr!, probe.stdio[3] as Readable]) s.on("end", () => eofs++).resume();
     await until(() => existsSync(join(h.home, ".cc-remote", "run", "b2", "pid")));
@@ -374,7 +376,7 @@ print(" ".join(sorted(found)))
     await until(() => eofs === 3, 5_000);
     expect(alive(daemon)).toBe(true);
     // Reaping, as a later start of the same session does: b2 has no session, so it stays.
-    Bun.spawnSync(["python3", "-S", RELAY, "reap", "s-none"], { env: { ...process.env, HOME: h.home } });
+    Bun.spawnSync(["python3", "-S", RELAY, "reap", "s-none"], { env: { ...process.env, VM_ON_DEMAND_RUN_DIR: UNMANAGED, HOME: h.home } });
     expect(alive(daemon)).toBe(true);
     process.kill(daemon, "SIGTERM");
     await until(() => !alive(daemon) && !h.runs().includes("b2"));
@@ -423,7 +425,7 @@ print(" ".join(sorted(found)))
     mkdirSync(join(h.home, ".cc-remote", "run", "elsewhere"));
     writeFileSync(join(h.home, ".cc-remote", "run", "elsewhere", "session"), "sess-x\n");
     writeFileSync(join(h.home, ".cc-remote", "run", "elsewhere", "host"), "another-machine\n");
-    const reap = Bun.spawnSync(["python3", "-S", RELAY, "reap", "sess-x"], { env: { ...process.env, HOME: h.home } });
+    const reap = Bun.spawnSync(["python3", "-S", RELAY, "reap", "sess-x"], { env: { ...process.env, VM_ON_DEMAND_RUN_DIR: UNMANAGED, HOME: h.home } });
     expect(reap.exitCode).toBe(0);
     expect(alive(daemon)).toBe(false);
     expect(h.runs()).toEqual(["elsewhere"]);
@@ -442,7 +444,7 @@ print(" ".join(sorted(found)))
     await until(() => h.events.hellos === 1 && existsSync(join(home, ".cc-remote", "run", "l1", "session")));
     const daemon = Number(readFileSync(join(home, ".cc-remote", "run", "l1", "pid"), "utf8"));
     await h.drop(first);
-    const reap = Bun.spawnSync(["python3", "-S", RELAY, "reap", "sess-long"], { env: { ...process.env, HOME: home } });
+    const reap = Bun.spawnSync(["python3", "-S", RELAY, "reap", "sess-long"], { env: { ...process.env, VM_ON_DEMAND_RUN_DIR: UNMANAGED, HOME: home } });
     expect(reap.exitCode).toBe(0);
     expect(alive(daemon)).toBe(false);
     expect(h.runs()).toEqual([]);

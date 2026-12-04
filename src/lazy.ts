@@ -62,7 +62,10 @@ const lastLine = (text: string) => text.split(/\r?\n/).map((l) => l.trim()).filt
  * - when the host can't be reached, the wake hook runs once for the messages waiting. Ready: the
  *   start runs again and they go then, never having reached the host before. Starting, or an
  *   error: each waiting message gets an ordinary end of turn that says so (turn.ts), the session
- *   stays open, and the next message tries again.
+ *   stays open, and the next message tries again;
+ * - once claude is up, the relay reconnects after a drop as always. A message sent meanwhile,
+ *   when the host can't be reached, runs the hook once (attachFailed): the host may have stopped
+ *   while idle. If claude turns out gone, the message ends its turn saying it wasn't run.
  *
  * With `eager` it connects at once and only remembers the handshake, for the next session.
  */
@@ -87,6 +90,11 @@ export class LazyHost extends EventEmitter {
   private woke = false;
   private wakeAbort?: AbortController;
   private waitingSince = 0;
+  /** Once claude is up: the messages sent since it last wrote anything, which it may never have got. */
+  private unanswered: Record<string, unknown>[] = [];
+  /** While the relay reconnects: the wake hook ran for a message waiting (once), and said the host is ready. */
+  private dropWoken = false;
+  private restarted = false;
   private killSignal: NodeJS.Signals = "SIGTERM";
   private readonly zh = detectLang(process.env) === "zh";
 
@@ -131,7 +139,10 @@ export class LazyHost extends EventEmitter {
     this.killed = true;
     this.killSignal = signal;
     // A start under way ends with an exit of its own, which ends this.
-    if (this.child) return this.child.kill(signal);
+    if (this.child) {
+      this.wakeAbort?.abort();
+      return this.child.kill(signal);
+    }
     if (this.state === "waking") {
       this.wakeAbort?.abort();
       return true;
@@ -145,6 +156,10 @@ export class LazyHost extends EventEmitter {
     if (this.state === "done") return;
     if (this.state === "live") {
       this.watch(line);
+      if (line.includes('"user"')) {
+        const m = parse(line);
+        if (m?.type === "user") this.unanswered.push(m);
+      }
       return void this.child!.stdin.write(`${line}\n`);
     }
     const m = line.includes('"control_request"') || line.includes('"user"') ? parse(line) : undefined;
@@ -210,6 +225,8 @@ export class LazyHost extends EventEmitter {
     const decoder = new StringDecoder("utf8");
     let rest = "";
     child.stdout.on("data", (chunk: Buffer) => {
+      // claude wrote: whatever was sent before has reached it.
+      if (this.state === "live") this.unanswered = [];
       rest += decoder.write(chunk);
       for (let nl = rest.indexOf("\n"); nl >= 0; nl = rest.indexOf("\n")) {
         const line = rest.slice(0, nl);
@@ -233,6 +250,11 @@ export class LazyHost extends EventEmitter {
       markUp(this.plan.host);
     });
     child.once("exit", (code: number | null, signal: NodeJS.Signals | null) => this.ended(child, code, signal));
+    child.onAttachFailed = (code, why) => this.attachFailed(code, why);
+    child.on("reconnected", () => {
+      this.dropWoken = false;
+      this.restarted = false;
+    });
     child.on("error", (e) => {
       if (this.child === child) this.emit("error", e);
     });
@@ -259,6 +281,16 @@ export class LazyHost extends EventEmitter {
   private ended(child: HostProcess, code: number | null, signal: NodeJS.Signals | null) {
     if (this.child !== child) return;
     this.child = undefined;
+    // The relay lost claude while messages waited on it: each gets an end of turn that says so.
+    if (child.up && child.lost && this.unanswered.length && !this.killed) {
+      const text = this.restarted
+        ? this.say(`${this.plan.host} had stopped while idle, and was started again for this message; claude there ended with it, so the message was not run. Send it again: the session goes on where it left off.`,
+          `${this.plan.host} 空闲时已经停机，刚才为这条消息重新开机；原来的 claude 随停机结束了，这条消息没有执行。请重新发送，会接着原来的会话继续。`)
+        : this.say(`The connection to ${this.plan.host} was lost and could not be restored, so this message was not run. Send it again: the session goes on where it left off.`,
+          `与 ${this.plan.host} 的连接断开后没能恢复，这条消息没有执行。请重新发送，会接着原来的会话继续。`);
+      for (const user of this.unanswered) for (const line of syntheticTurn(text, user, this.plan.shape, Date.now())) this.out(line);
+      this.unanswered = [];
+    }
     // claude ran: its end is the session's, as always. So is a stop the SDK asked for.
     if (child.up || this.killed) return this.finish(code, signal, !child.up);
     const why = lastLine(child.failure) || `ssh exited with ${code}`;
@@ -295,6 +327,31 @@ export class LazyHost extends EventEmitter {
       ? this.say(`${this.plan.host} is starting up, so this message was not sent yet${reason}. Send it again in a minute.`,
         `${this.plan.host} 正在启动，这条消息还没有发送${reason.replace(/^ \((.*)\)$/, "（$1）")}。请稍等一分钟后重新发送。`)
       : this.say(`Could not start ${this.plan.host}${reason}. This message was not sent.`, `无法启动 ${this.plan.host}${reason.replace(/^ \((.*)\)$/, "（$1）")}。这条消息没有发送。`));
+  }
+
+  /**
+   * The relay's reconnect found the host unreachable. Its heartbeat alone never wakes it; with a
+   * message waiting, the host may have stopped while idle, so the hook runs, once per drop. Ready:
+   * the next attempt goes at once, and finds claude there (the link only dropped), or gone (the
+   * host had stopped), and ended() says so for the message. Otherwise reconnecting goes on.
+   */
+  private async attachFailed(code: number | null, why: string): Promise<boolean> {
+    if (code !== 255 || !unreachable(why)) return false;
+    markDown(this.plan.host);
+    if (this.dropWoken || !this.unanswered.length || this.killed) return false;
+    this.dropWoken = true;
+    this.wakes++;
+    process.stderr.write(`cc-remote: ${this.plan.host} can't be reached (${why}) and a message is waiting; running its wake hook\n`);
+    const abort = (this.wakeAbort = new AbortController());
+    const outcome = await runWake(this.plan.host, this.plan.hook, abort.signal);
+    this.wakeAbort = undefined;
+    if (outcome.kind !== "ready" || this.killed) {
+      if (!this.killed) process.stderr.write(`cc-remote: ${this.plan.host} is not ready${outcome.reason ? ` (${outcome.reason})` : ""}; still reconnecting\n`);
+      return false;
+    }
+    markUp(this.plan.host);
+    this.restarted = true;
+    return true;
   }
 
   /** The SDK cancels the turn that is waiting for the host: it ends at once, nothing having run. */

@@ -201,6 +201,15 @@ export class HostProcess extends EventEmitter {
   channels = 0;
   /** What the last start printed when it ended before claude came up: why it failed. */
   failure = "";
+  /** Why the relay gave up on claude, when it did, which may not have read what was sent last. */
+  lost = "";
+  /**
+   * Under the relay, after a reconnect attempt failed: what its ssh exited with and said last.
+   * Resolves true when the host was made reachable meanwhile (lazy.ts wakes a stopped host for a
+   * message that waits), and the next attempt goes at once.
+   */
+  onAttachFailed?: (code: number | null, why: string) => Promise<boolean>;
+  private lastCode: number | null = null;
   private current?: ChildProcess;
   private stopping = false;
   private started = false;
@@ -591,7 +600,10 @@ export class HostProcess extends EventEmitter {
         // The host ran the attach and it found no daemon, or the daemon never answered.
         settle(err.includes(GONE_TOKEN) || ran ? "gone" : "failed");
       };
-      child.once("close", close);
+      child.once("close", (code: number | null) => {
+        if (!closed) this.lastCode = code;
+        close();
+      });
       child.once("error", (e) => {
         err += `${e.message}\n`;
         close();
@@ -609,12 +621,15 @@ export class HostProcess extends EventEmitter {
     const relay = this.plan.relay!;
     if (!this.stopping) process.stderr.write("cc-remote: lost the connection to the host; reconnecting\n");
     const deadline = this.client.lastFrame + relay.graceMs;
+    // The host was just made reachable: one more attempt, at once, whatever the time.
+    let now = false;
     for (let attempt = 0; !this.done; attempt++) {
-      const wait = attempt ? BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)]! : 0;
-      if (Date.now() + wait > deadline) {
+      const wait = attempt && !now ? BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)]! : 0;
+      if (!now && Date.now() + wait > deadline) {
         const why = this.lastError ? ` (${this.lastError})` : "";
         return this.relayFailed(`cc-remote: could not reconnect to the host${why}; this claude is gone, and the next message resumes the session`);
       }
+      now = false;
       if (wait) await this.sleep(wait);
       if (this.done) return;
       const child = this.spawn(relay.attach());
@@ -624,11 +639,13 @@ export class HostProcess extends EventEmitter {
       if (r === "up") {
         this.reconnecting = false;
         if (!this.stopping) process.stderr.write("cc-remote: reconnected\n");
+        this.emit("reconnected");
         return;
       }
       if (r === "gone") {
         return this.relayFailed("cc-remote: claude on the host is gone (the host restarted, or the session was taken up elsewhere); the next message resumes the session");
       }
+      if (this.onAttachFailed && !this.stopping) now = await this.onAttachFailed(this.lastCode, this.lastError);
     }
   }
 
@@ -648,6 +665,7 @@ export class HostProcess extends EventEmitter {
     if (this.done) return;
     // Asked to stop, it reports the stop, as a session that got there would.
     if (this.killed) return this.endRelay(null, this.stopSignal, true);
+    this.lost = message;
     process.stderr.write(`${message}\n`);
     this.endRelay(255, null);
   }

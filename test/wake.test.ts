@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cachedHandshake, initializeAnswer, rememberHandshake } from "../src/handshake";
@@ -7,6 +7,7 @@ import { syntheticTurn, turnShape } from "../src/turn";
 import { versionCache } from "../src/version";
 import { runWake, WAKE, wakeArgv, wakeConfig } from "../src/wake";
 import { fakeHost, ownHome } from "./fakehost";
+import { processes } from "./processes";
 
 // By its real path, as cc-remote sees its working directory: macOS reaches the temporary folder through /var.
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-remote-wake-")));
@@ -137,6 +138,13 @@ describe("syntheticTurn", () => {
     expect([lines[0].state, lines[3].state]).toEqual(["running", "idle"]);
   });
 });
+
+const until = async (check: () => boolean, ms = 20_000) => {
+  for (const end = Date.now() + ms; !check();) {
+    if (Date.now() > end) throw new Error("timed out");
+    await Bun.sleep(25);
+  }
+};
 
 /** Lines of JSON from a stream, as they come. */
 function reader(stream: ReadableStream<Uint8Array>) {
@@ -382,6 +390,63 @@ exit 70`);
     expect(logged(wakeLog)).toHaveLength(1);
     expect(logged(claudeLog)).toContain("request mcp_status");
     expect(ran()).toEqual([]);
+    expect(await s.close()).toBe(0);
+  }, SPAWNS);
+
+  /** Under the relay, as sessions run by default: its daemon's pid, and the bridge that carries the link. */
+  const relayProcesses = () => {
+    const root = join(host.home, ".cc-remote", "run");
+    const daemons = (existsSync(root) ? readdirSync(root) : []).flatMap((run) => {
+      const pid = Number(existsSync(join(root, run, "pid")) ? readFileSync(join(root, run, "pid"), "utf8") : 0);
+      return pid && processes().some(([p]) => p === pid) ? [pid] : [];
+    });
+    const bridges = processes().filter(([pid, cmd]) => cmd.includes(host.home) && / run [0-9a-f]+ /.test(cmd) && !daemons.includes(pid)).map(([pid]) => pid);
+    return { daemons, bridges };
+  };
+  const RELAY_ON = { CC_REMOTE_RECONNECT_GRACE: "120" };
+
+  test("a chat left open while the host stopped: reconnecting alone wakes nothing; the next message wakes it once, and says to send it again", async () => {
+    managed();
+    reset({ stopped: false, mode: "ready" });
+    const s = session(RELAY_ON);
+    await s.open();
+    s.user("one");
+    await s.result("ran: one");
+    const { daemons } = relayProcesses();
+    expect(daemons).toHaveLength(1);
+    // The idle shutdown: the host goes off, and everything on it with it.
+    writeFileSync(stopped, "");
+    process.kill(daemons[0]!, "SIGKILL");
+    const attaches = () => host.calls().filter((c) => c.includes(" attach "));
+    await until(() => attaches().length >= 2);
+    expect(logged(wakeLog)).toEqual([]);
+    s.user("two");
+    const result = await s.result("had stopped while idle");
+    expect(result.is_error).toBe(false);
+    expect(logged(wakeLog)).toEqual(["wake --host box --wait 5"]);
+    expect(ran()).toEqual(["user one"]);
+    expect(await s.proc.exited).toBe(255);
+    expect(s.stderr()).toContain("a message is waiting; running its wake hook");
+  }, SPAWNS);
+
+  test("a link that only dropped: the message waiting runs the hook, then goes through, once", async () => {
+    managed();
+    reset({ stopped: false, mode: "ready" });
+    const s = session(RELAY_ON);
+    await s.open();
+    s.user("one");
+    await s.result("ran: one");
+    const { bridges } = relayProcesses();
+    expect(bridges).toHaveLength(1);
+    // Unreachable for a while (a network change); claude goes on on the host.
+    writeFileSync(stopped, "");
+    process.kill(bridges[0]!, "SIGKILL");
+    await until(() => s.stderr().includes("reconnecting"));
+    s.user("two");
+    await s.result("ran: two");
+    expect(logged(wakeLog)).toHaveLength(1);
+    expect(ran()).toEqual(["user one", "user two"]);
+    expect(s.out.lines.filter((m) => m.type === "result" && String(m.result).includes("not run"))).toEqual([]);
     expect(await s.close()).toBe(0);
   }, SPAWNS);
 

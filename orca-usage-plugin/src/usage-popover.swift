@@ -26,6 +26,17 @@ struct UpdateInfo: Decodable {
     let message: String?
 }
 
+/// The remote claude against its update channel, and the update its button runs there.
+struct HostClaudeInfo: Decodable {
+    let current: String
+    let latest: String?
+    let channel: String
+    let available: Bool
+    /// "idle", "running", "done", "stopped" (the server is off and isn't started for this) or "failed".
+    let state: String
+    let message: String?
+}
+
 struct UsageState: Decodable {
     let rows: [UsageRow]
     let tokens: TokenTotals?
@@ -34,6 +45,7 @@ struct UsageState: Decodable {
     /// The central server, said beside the refresh button as Orca's panel says "all agents".
     let host: String?
     let update: UpdateInfo?
+    let hostClaude: HostClaudeInfo?
 }
 
 func rgb(_ hex: UInt32) -> NSColor {
@@ -247,7 +259,7 @@ final class Popover: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        render(UsageState(rows: [], tokens: nil, querying: true, queryFailed: false, host: nil, update: nil))
+        render(UsageState(rows: [], tokens: nil, querying: true, queryFailed: false, host: nil, update: nil, hostClaude: nil))
         panel.orderFrontRegardless()
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self else { return }
@@ -282,7 +294,7 @@ final class Popover: NSObject, NSWindowDelegate {
 
     func render(_ state: UsageState) {
         let rows = Array(state.rows.prefix(12))
-        let banner: CGFloat = state.update == nil ? 0 : 52
+        let banner: CGFloat = (state.update == nil ? 0 : 52) + (state.hostClaude == nil ? 0 : 52)
         let bodyHeight = CGFloat(max(42, rows.count * 56 + (state.tokens == nil ? 0 : 42))) + banner
         let height = min(450, bodyHeight + 58)
         let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
@@ -327,7 +339,6 @@ final class Popover: NSObject, NSWindowDelegate {
         background.addSubview(scroll)
 
         if let update = state.update {
-            let top = bodyHeight - 4
             let failed = update.state == "failed" || update.state == "partial"
             let heading: String
             switch update.state {
@@ -337,22 +348,23 @@ final class Popover: NSObject, NSWindowDelegate {
             case "failed": heading = "cc-remote 更新失败"
             default: heading = "cc-remote 有新版本"
             }
-            let title = label(heading, size: 12, weight: .medium, colour: failed ? .systemOrange : .labelColor)
-            title.frame = NSRect(x: 16, y: top - 18, width: width - 112, height: 16)
-            body.addSubview(title)
-            let detail = label(update.message ?? "已安装 \(update.current) → 源码 \(update.latest)", size: 10, colour: .secondaryLabelColor)
-            detail.frame = NSRect(x: 16, y: top - 34, width: width - 112, height: 14)
-            body.addSubview(detail)
-            if update.state == "idle" || failed {
-                let button = FirstMouseButton(title: failed ? "重试" : "更新", target: self, action: #selector(updatePressed))
-                button.bezelStyle = .rounded
-                button.controlSize = .small
-                button.frame = NSRect(x: width - 88, y: top - 32, width: 72, height: 26)
-                body.addSubview(button)
+            addBanner(to: body, top: bodyHeight - 4, width: width, heading: heading,
+                      detail: update.message ?? "已安装 \(update.current) → 源码 \(update.latest)", failed: failed,
+                      button: update.state == "idle" || failed ? (failed ? "重试" : "更新") : nil, action: #selector(updatePressed))
+        }
+        if let claude = state.hostClaude {
+            let failed = claude.state == "failed" || claude.state == "stopped"
+            let heading: String
+            let detail: String
+            switch claude.state {
+            case "running": heading = "正在更新远端 Claude…"; detail = claude.message ?? "在服务器上运行 claude update"
+            case "done": heading = "远端 Claude 已更新"; detail = claude.message ?? claude.current
+            case "stopped": heading = "服务器未开机，远端 Claude 没有更新"; detail = claude.message ?? "发一条聊天消息让它开机后再更新"
+            case "failed": heading = "远端 Claude 更新失败"; detail = claude.message ?? "运行 cc-remote update --host-claude 查看原因"
+            default: heading = "远端 Claude 有新版本"; detail = "已安装 \(claude.current) → \(claude.channel) 渠道 \(claude.latest ?? "")"
             }
-            let separator = NSBox(frame: NSRect(x: 16, y: top - 46, width: width - 32, height: 1))
-            separator.boxType = .separator
-            body.addSubview(separator)
+            addBanner(to: body, top: bodyHeight - 4 - (state.update == nil ? 0 : 52), width: width, heading: heading, detail: detail, failed: failed,
+                      button: claude.state == "idle" || failed ? (failed ? "重试" : "更新") : nil, action: #selector(hostClaudeUpdatePressed))
         }
 
         for (index, row) in rows.enumerated() {
@@ -396,6 +408,30 @@ final class Popover: NSObject, NSWindowDelegate {
     }
     @objc func updatePressed() {
         FileHandle.standardOutput.write(Data("{\"action\":\"update\"}\n".utf8))
+    }
+    @objc func hostClaudeUpdatePressed() {
+        FileHandle.standardOutput.write(Data("{\"action\":\"host-claude-update\"}\n".utf8))
+    }
+
+    /// One update banner, 52 points from `top` down: a heading, a line of detail, and its button.
+    func addBanner(to body: NSView, top: CGFloat, width: CGFloat, heading: String, detail: String, failed: Bool, button: String?, action: Selector) {
+        let title = label(heading, size: 12, weight: .medium, colour: failed ? .systemOrange : .labelColor)
+        title.frame = NSRect(x: 16, y: top - 18, width: width - 112, height: 16)
+        body.addSubview(title)
+        let line = label(detail, size: 10, colour: .secondaryLabelColor)
+        line.frame = NSRect(x: 16, y: top - 34, width: width - 112, height: 14)
+        line.toolTip = detail
+        body.addSubview(line)
+        if let button {
+            let control = FirstMouseButton(title: button, target: self, action: action)
+            control.bezelStyle = .rounded
+            control.controlSize = .small
+            control.frame = NSRect(x: width - 88, y: top - 32, width: 72, height: 26)
+            body.addSubview(control)
+        }
+        let separator = NSBox(frame: NSRect(x: 16, y: top - 46, width: width - 32, height: 1))
+        separator.boxType = .separator
+        body.addSubview(separator)
     }
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 }

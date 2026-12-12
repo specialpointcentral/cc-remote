@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { activate, binary, layout, writeInstall } from "../src/install/layout";
 import { saveUpdateStatus, updateNotice } from "../src/update/notice";
+import { saveHostClaudeStatus } from "../src/host-claude";
 import * as usage from "../src/usage";
 import { cacheDir, versionCache } from "../src/version";
 
@@ -19,6 +20,8 @@ type Worker = {
   formatLimits(rows: any[], now?: number): any[];
   formatLimitStatus(rows: any[], update?: unknown): { text: string };
   readUpdate(dir: string, home: string): { current: string; latest: string } | null;
+  readHostClaude(dir: string, host: string): unknown;
+  hostClaudeInfo(status: unknown): { available: boolean } | null;
 };
 const worker: Worker = await import(join(import.meta.dir, "..", "orca-usage-plugin", "src", "worker.mjs"));
 
@@ -72,6 +75,15 @@ describe("the usage plugin and cc-remote", () => {
     const shown = worker.formatLimits(rows);
     expect(shown.map((r: any) => [r.label, r.used])).toEqual([["每周 · 全部模型", 3], ["每周 · Fable", 2]]);
     expect(worker.formatLimitStatus(shown).text).toBe("远程 Claude Fable 2%");
+  });
+
+  test("the plugin finds the remote claude's check where cc-remote saves it, and offers its update", () => {
+    process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+    const status = { host: "host-a", current: "2.1.337", channel: "latest", latest: "2.1.346", checkedAt: Date.now() };
+    saveHostClaudeStatus(status);
+    expect(worker.readHostClaude(worker.cacheRoot(), "host-a")).toEqual(status);
+    expect(worker.hostClaudeInfo(worker.readHostClaude(worker.cacheRoot(), "host-a"))?.available).toBe(true);
+    expect(worker.readHostClaude(worker.cacheRoot(), "host-b")).toBeNull();
   });
 
   test("agree on the update to offer: one found for the installed version, none once it has switched", () => {

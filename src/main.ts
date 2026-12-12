@@ -22,6 +22,7 @@ import { WINDOWS } from "./platform";
 import { hostVersion, quote, rsh } from "./ssh";
 import { killAll } from "./tools";
 import { home } from "./tools/util";
+import { checkHostClaude, updateAvailable } from "./host-claude";
 import { savedVersion, tooOld } from "./version";
 import { downRecently, wakeArgv, wakeConfig } from "./wake";
 import { type FetchedUsage, lastSessionUsage, rememberFetchedUsage, renderUsage, savedUsage } from "./usage";
@@ -123,6 +124,9 @@ async function doctor(target: string) {
   if (!saved) console.log(`remote claude: ${out}`);
   const problem = tooOld(target, out!);
   if (problem) fail(problem);
+  // Off under update's own check (CC_REMOTE_NO_UPDATE_CHECK), which only needs the version above.
+  const newer = await checkHostClaude(target, { force: !saved });
+  if (updateAvailable(newer)) console.log(`remote claude update: ${newer.latest} is out on ${newer.channel} (cc-remote update --host-claude)`);
   const r = checkRedaction();
   if (r.on) {
     const kinds = [...new Set(r.values.map((v) => v.kind))].join(", ");
@@ -238,7 +242,8 @@ if (args.version) {
       saved = true;
     }
     console.log(renderUsage(target, usage, lastSessionUsage(target), saved));
-    await checked;
+    // After the usage query, which found whether the host is up: a stopped one isn't asked again.
+    await Promise.all([checked, checkHostClaude(target)]);
   }
   else serve(target);
 }

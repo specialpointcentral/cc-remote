@@ -8,6 +8,7 @@ import { updateInstalledPlugin } from "../setup/orca-plugin";
 import { detectLang, lang, setLang, t } from "../setup/ui/i18n";
 import { inUse } from "./inuse";
 import { sourceId, VERSION_ID } from "./local";
+import { checkHostClaude, hostClaudeLine, updateHostClaude } from "../host-claude";
 import { saveUpdateStatus, sourceDir, updateStatus } from "./notice";
 import { checksumFor, download, latestVersion, sha256 } from "./release";
 
@@ -23,6 +24,7 @@ import { checksumFor, download, latestVersion, sha256 } from "./release";
 const USAGE = {
   en: `Usage: cc-remote update [--check | --rollback] [--source <dir>] [--host <destination>] [--skip-host-check]
        cc-remote update --release [<v>] [--check] [--host <destination>] [--skip-host-check]
+       cc-remote update --host-claude [--check] [--host <destination>]
 
 Builds cc-remote from its source checkout, installs the build beside the current one and switches
 ~/.local/bin/cc-remote to it. Running sessions and chats keep the version they started with; new
@@ -44,11 +46,16 @@ ones get the new version.
                       ($CC_REMOTE_HOST, else the host file)
   --skip-host-check   switch even when the central server can't be reached to check its claude
                       (a server that answers with a claude that is too old still stops the update)
+  --host-claude       update claude on the central server instead (claude update there, on the
+                      channel its settings name); with --check, only say whether there is a newer
+                      one. A server with a wake hook that is stopped isn't started for it
   --lang en|zh        language of the messages
 
-Exit status 3: cc-remote was updated, but the Orca usage plugin wasn't.`,
+Exit status 3: cc-remote was updated, but the Orca usage plugin wasn't. With --host-claude, 75:
+the central server can't be reached.`,
   zh: `用法：cc-remote update [--check | --rollback] [--source <目录>] [--host <目标>] [--skip-host-check]
       cc-remote update --release [<版本>] [--check] [--host <目标>] [--skip-host-check]
+      cc-remote update --host-claude [--check] [--host <目标>]
 
 从源码目录编译 cc-remote，安装在当前版本旁边，并把 ~/.local/bin/cc-remote 切换过去。
 正在运行的会话和聊天继续使用启动时的版本；之后新开的才会用新版本。
@@ -67,18 +74,20 @@ Exit status 3: cc-remote was updated, but the Orca usage plugin wasn't.`,
                       用新版本检查哪台中心服务器的 claude（$CC_REMOTE_HOST，否则用 host 文件）
   --skip-host-check   中心服务器连不上、无法检查其 claude 时也照样切换
                       （服务器能连上但 claude 太旧时，仍会停止更新）
+  --host-claude       改为更新中心服务器上的 claude（在那里运行 claude update，按它设置里的渠道）；
+                      加 --check 时只说明有没有新版本。配置了唤醒钩子且已停机的服务器不会因此开机
   --lang en|zh        提示信息的语言
 
-退出状态 3：cc-remote 已更新，但 Orca 用量插件没有更新。`,
+退出状态 3：cc-remote 已更新，但 Orca 用量插件没有更新。加 --host-claude 时，75 表示连不上中心服务器。`,
 };
 
 /** `orcaPlugin`: an installed Orca usage plugin follows an update (auto), is all that's updated (only), or is left (skip). */
-type Options = { check: boolean; version?: string; rollback: boolean; release: boolean; source?: string; host?: string; orcaPlugin: "auto" | "only" | "skip"; orcaProfile?: string; skipHostCheck: boolean; help: boolean; lang?: string };
+type Options = { check: boolean; version?: string; rollback: boolean; release: boolean; source?: string; host?: string; orcaPlugin: "auto" | "only" | "skip"; orcaProfile?: string; skipHostCheck: boolean; hostClaude: boolean; help: boolean; lang?: string };
 
 class Usage extends Error {}
 
 function parse(argv: string[]): Options {
-  const o: Options = { check: false, rollback: false, release: false, orcaPlugin: "auto", skipHostCheck: false, help: false };
+  const o: Options = { check: false, rollback: false, release: false, orcaPlugin: "auto", skipHostCheck: false, hostClaude: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     const [flag, inline] = a.startsWith("--") && a.includes("=") ? [a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)] : [a, undefined];
@@ -90,6 +99,7 @@ function parse(argv: string[]): Options {
     if (flag === "--check") o.check = true;
     else if (flag === "--rollback") o.rollback = true;
     else if (flag === "--skip-host-check") o.skipHostCheck = true;
+    else if (flag === "--host-claude") o.hostClaude = true;
     else if (flag === "--release") {
       // A version may follow, as in `--release 0.3.1` or `--release=0.3.1`: none is the latest.
       o.release = true;
@@ -113,6 +123,7 @@ function parse(argv: string[]): Options {
   if (o.source !== undefined && (o.release || o.rollback)) throw new Usage("--source names what to build: it doesn't go with --release or --rollback");
   if (o.orcaPlugin === "only" && (o.check || o.rollback || o.release || o.source !== undefined)) throw new Usage("--orca-plugin only goes on its own");
   if (o.lang !== undefined && o.lang !== "en" && o.lang !== "zh") throw new Usage("--lang takes en or zh");
+  if (o.hostClaude && (o.rollback || o.release || o.source !== undefined || o.orcaPlugin !== "auto" || o.skipHostCheck)) throw new Usage("--host-claude goes with --check and --host only");
   return o;
 }
 
@@ -230,6 +241,19 @@ export async function main(argv: string[], io: UpdateIo = {}): Promise<number> {
   }
   // Before the update lock: an update in progress runs this with the new build.
   if (o.orcaPlugin === "only") return updateOrcaPlugin(env, platform, say, o.orcaProfile);
+  if (o.hostClaude) {
+    // Not cc-remote's install at all: the central server's claude, which the lock doesn't guard.
+    const host = configuredHost(env, env.HOME || env.USERPROFILE || "", o.host);
+    if (!host) {
+      say(t("No central server: pass --host, set CC_REMOTE_HOST, or run cc-remote setup.", "没有中心服务器：请传 --host、设置 CC_REMOTE_HOST，或运行 cc-remote setup。"));
+      return 2;
+    }
+    if (o.check) {
+      say(hostClaudeLine(await checkHostClaude(host, { force: true }), host));
+      return 0;
+    }
+    return updateHostClaude(host, say);
+  }
   const l = layout(env, platform);
   const state = installed(l);
   const info = readInstall(l);
@@ -425,7 +449,7 @@ async function hostGate(bin: string, o: Options, env: Record<string, string | un
   for (const line of doctor.out.trim().split("\n")) say(`  ${line}`);
   if (reached || !o.skipHostCheck) {
     say(reached
-      ? t(`Not switched: update claude on ${host}, then run \`cc-remote update\` again.`, `没有切换：请先更新 ${host} 上的 claude，再运行 \`cc-remote update\`。`)
+      ? t(`Not switched: update claude on ${host} (cc-remote update --host-claude), then run \`cc-remote update\` again.`, `没有切换：请先更新 ${host} 上的 claude（cc-remote update --host-claude），再运行 \`cc-remote update\`。`)
       : t(`Not switched: ${host} couldn't be checked. Fix the connection, or pass --skip-host-check to switch anyway.`, `没有切换：无法检查 ${host}。请修复连接，或加 --skip-host-check 强制切换。`));
     return false;
   }

@@ -113,11 +113,20 @@ export function formatLimits(rows, now = Date.now()) {
 const RANK = { high: 3, warn: 2, ok: 1 };
 
 /**
+ * The item's icon and tooltip: a download arrow while cc-remote's checkout has a newer build or the
+ * remote claude has a newer release, which the popover has buttons for; a gauge otherwise.
+ */
+function cueFor(update, hostClaude) {
+  const what = [update && 'cc-remote', hostClaude?.available && '远端 Claude'].filter(Boolean);
+  return what.length ? { icon: 'download', tooltip: `点击查看远程 Claude 用量 · ${what.join(' 和 ')} 可更新` } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
+}
+
+/**
  * The status-bar item for the plan's rows: the server's headline row; without one, the row most in
  * trouble, then the most used. Its tone and staleness are that row's alone.
  */
-export function formatLimitStatus(rows, update = null) {
-  const cue = update ? { icon: 'download', tooltip: '点击查看远程 Claude 用量 · cc-remote 可更新' } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
+export function formatLimitStatus(rows, update = null, hostClaude = null) {
+  const cue = cueFor(update, hostClaude);
   // No limits to show: no number and no placeholder, the item stays only to open the popover.
   if (!rows.length) return { id: 'remote-usage', text: '远程 Claude', ...cue, tone: 'neutral' };
   const shown = rows.find((r) => r.active) ?? [...rows].sort((a, b) => (RANK[b.level] ?? 0) - (RANK[a.level] ?? 0) || b.used - a.used)[0];
@@ -129,11 +138,11 @@ export function formatLimitStatus(rows, update = null) {
  * The status-bar item, labelled remote, apart from Orca's local Claude account: the five-hour row
  * (else the seven-day one), stale and coloured by that row alone, not by limits it doesn't show.
  */
-export function formatStatus(rows, update = null) {
+export function formatStatus(rows, update = null, hostClaude = null) {
   const seven = rows.find((r) => r.label === '7 天');
   const shown = rows.find((r) => r.label === '5 小时') ?? seven;
-  // A newer cc-remote is a quiet cue on the item: its icon and tooltip, the popover has the button.
-  const cue = update ? { icon: 'download', tooltip: '点击查看远程 Claude 用量 · cc-remote 可更新' } : { icon: 'gauge', tooltip: '点击查看远程 Claude 用量' };
+  // A newer cc-remote or remote claude is a quiet cue on the item: its icon and tooltip, the popover has the button.
+  const cue = cueFor(update, hostClaude);
   if (!shown) return { id: 'remote-usage', text: '远程 Claude：等待数据', ...cue, tone: 'neutral' };
   const text = `远程 Claude ${shown === seven ? '7 天 ' : ''}${shown.used}%${shown.stale ? '（过期）' : ''}`;
   return { id: 'remote-usage', text, ...cue, tone: TONE[shown.level] };
@@ -152,6 +161,40 @@ export function readUpdate(dir, home = homedir()) {
     return typeof installed === 'string' && installed !== s.current ? null : { current: s.current, latest: s.latest };
   } catch { return null; }
 }
+
+/** Whether version `a` comes before `b`, comparing major.minor.patch, as cc-remote's version.ts does. */
+export function olderVersion(a, b) {
+  const [x, y] = [a, b].map((v) => String(v).split(/[.-]/).map(Number));
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i];
+  return false;
+}
+
+/**
+ * The remote claude against its update channel, as cc-remote's host-claude.ts saved it (the check
+ * rides along with `cc-remote usage`): named by the host's sha256, as the usage files are.
+ */
+export function readHostClaude(dir, host) {
+  try {
+    const key = createHash('sha256').update(host).digest('hex').slice(0, 24);
+    const d = JSON.parse(readSmall(join(dir, `host-claude-v1-${key}.json`)) ?? '');
+    if (d?.host !== host || typeof d.current !== 'string' || typeof d.channel !== 'string' || typeof d.checkedAt !== 'number') return null;
+    return d.latest === undefined || typeof d.latest === 'string' ? d : null;
+  } catch { return null; }
+}
+
+/**
+ * The popover's remote claude section: while there is a newer release, or an update the button ran
+ * is running or has said how it went (done, failed, or "stopped": the server is off, and cc-remote
+ * doesn't start it for this). None otherwise.
+ */
+export function hostClaudeInfo(status, updating = { state: 'idle', message: null }) {
+  const available = Boolean(status?.latest) && olderVersion(status.current, status.latest);
+  if (!available && updating.state === 'idle') return null;
+  return { current: status?.current ?? '', latest: status?.latest ?? null, channel: status?.channel ?? 'latest', available, state: updating.state, message: updating.message };
+}
+
+/** What a command said last, for a one-line message. */
+const lastLine = (text) => String(text ?? '').trim().split('\n').map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, 120);
 
 /** Whether to refresh on its own: no data yet, data getting old, or a window past its reset. */
 export function refreshDue(account, modelLimits, rows, now = Date.now()) {
@@ -253,9 +296,11 @@ export default function activate(orca) {
   let lastQuery = 0;
   let querying = false;
   let queryFailed = false;
-  let popoverState = { rows: [], tokens: null, querying: false, queryFailed: false, host: '', update: null };
+  let popoverState = { rows: [], tokens: null, querying: false, queryFailed: false, host: '', update: null, hostClaude: null };
   // The update the popover's button runs: idle, running, done or failed, and what it said.
   let updating = { state: 'idle', message: null };
+  // The same for the remote claude's button, which may also find the server stopped.
+  let updatingClaude = { state: 'idle', message: null };
   const localBinary = () => {
     const path = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'cc-remote.exe' : 'cc-remote');
     return existsSync(path) ? path : 'cc-remote';
@@ -270,9 +315,10 @@ export default function activate(orca) {
       const planRows = limitRows(limits);
       const rows = planRows ? formatLimits(planRows) : formatPanel(account, model);
       const available = readUpdate(dir);
-      const status = planRows ? formatLimitStatus(rows, available) : formatStatus(rows, available);
+      const hostClaude = host ? hostClaudeInfo(readHostClaude(dir, host), updatingClaude) : null;
+      const status = planRows ? formatLimitStatus(rows, available, hostClaude) : formatStatus(rows, available, hostClaude);
       const update = available || updating.state !== 'idle' ? { current: available?.current ?? '', latest: available?.latest ?? '', ...updating } : null;
-      popoverState = { rows, tokens: session?.totals ?? null, querying, queryFailed, host, update };
+      popoverState = { rows, tokens: session?.totals ?? null, querying, queryFailed, host, update, hostClaude };
       // Apart: the popover's countdowns change every minute, the status bar's text rarely.
       const statusText = JSON.stringify(status);
       if (statusText !== lastStatus) {
@@ -316,6 +362,24 @@ export default function activate(orca) {
       },
     ).finally(() => void refresh());
   };
+  /**
+   * The popover's remote claude button: `cc-remote update --host-claude`, which runs claude update
+   * on the server; 75 when the server can't be reached, which it doesn't start for this.
+   */
+  const runHostClaudeUpdate = () => {
+    if (updatingClaude.state === 'running') return;
+    updatingClaude = { state: 'running', message: null };
+    void refresh();
+    void run(localBinary(), ['update', '--host-claude', '--lang', 'zh'], { timeout: 15 * 60_000, windowsHide: true }).then(
+      ({ stdout }) => { updatingClaude = { state: 'done', message: lastLine(stdout) ?? '已更新，新开的聊天将使用新版本' }; },
+      (e) => {
+        const said = lastLine(`${e.stdout ?? ''}\n${e.stderr ?? ''}`);
+        updatingClaude = e.code === 75
+          ? { state: 'stopped', message: said ?? '服务器未开机：发一条聊天消息让它开机后再更新' }
+          : { state: 'failed', message: said ?? '运行 cc-remote update --host-claude 查看原因' };
+      },
+    ).finally(() => void refresh());
+  };
   if (process.platform === 'darwin') {
     // Ahead of the first click, which then opens it at once instead of waiting for swiftc.
     popoverBinary().catch((e) => console.error('Remote Claude usage popover:', e.message));
@@ -323,7 +387,7 @@ export default function activate(orca) {
       const child = spawn(await popoverBinary(), [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.stderr.on('data', (data) => console.error('Remote Claude usage popover:', String(data).trim()));
       return child;
-    }, (action) => (action === 'update' ? runUpdate() : fetchRemote(0)));
+    }, (action) => (action === 'update' ? runUpdate() : action === 'host-claude-update' ? runHostClaudeUpdate() : fetchRemote(0)));
   }
   orca.commands?.register('usage.open', async () => {
     if (popover) {

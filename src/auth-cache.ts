@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { checkHostClaude } from "./host-claude";
 import { WINDOWS } from "./platform";
 import { remoteCommand, rsh, runRemote } from "./ssh";
 import { cacheFolder } from "./version";
@@ -156,6 +157,12 @@ export async function runClaude(host: string, args: string[], cwd: string): Prom
     } finally {
       forgetAuth(host);
     }
+  }
+  if (args[0] === "update" || args[0] === "upgrade") {
+    // claude updating itself there: what it is now goes to the version cache and the plugin's file.
+    const code = await runRemote(host, args, cwd);
+    await checkHostClaude(host, { force: true });
+    return code;
   }
   if (kind !== "status") return runRemote(host, args, cwd);
   const { out, code } = cachedAuth(host, args) ?? (await managedProbe(host, args, cwd));

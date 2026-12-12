@@ -209,6 +209,15 @@ version stops the update (`--skip-host-check` switches anyway when the server ca
 Old versions are removed once nothing runs them, and the previous one stays for `--rollback`.
 cc-remote never updates itself without a yes at a terminal or a click in the plugin.
 
+**The server's claude.** `cc-remote update --host-claude` runs `claude update` on the central server,
+on the update channel its settings name (`autoUpdatesChannel`, `latest` unless set), then reads its
+version again for Orca's version probe. `--host-claude --check` only says whether that channel has a
+newer release. Sessions running there keep the claude they started with; new ones get the new one.
+A server with a wake hook that is stopped isn't started for this: the update exits with status 75
+and says to start it with a chat message first. `cc-remote usage` checks the channel at most once an
+hour (off with `CC_REMOTE_NO_UPDATE_CHECK=1`), `doctor` says when there is a newer release, and the
+Orca usage plugin offers a button for it.
+
 ## Viewing usage
 
 Run `cc-remote usage` to ask the remote Claude for the limits its plan has, with their use and reset
@@ -225,13 +234,17 @@ item for the remote Claude's headline limit: the row the server picks for a sing
 the five-hour session or, on a plan without one, a weekly limit. On macOS, click it to open a compact
 popover with a bar for each limit the plan has, reset countdowns and the latest session's token
 breakdown. The popover currently supports macOS and requires a local Swift compiler on first launch.
-Bars are coloured by the server's own grading of each limit (normal, warning, critical); only limits
-cc-remote read from an older reply without it are coloured by pace, as in a Claude status line. Clicking the status-bar
+Bars are coloured by pace, as in a Claude status line: plain at or under the even pace for the time
+gone in the window, orange over it, red over it by 60% of the headroom left. A limit whose window
+length or reset isn't known takes the server's own grading (normal, warning, critical) instead.
+When cc-remote's checkout has a newer build, or the server's claude a newer release on its channel,
+the item's icon turns into a download arrow and the popover has a button for each. Clicking the status-bar
 item refreshes the remote quota through `cc-remote usage`, at most once a minute; normal turns also
 update the limits they report, and the plugin refreshes on its own once what it shows is 20 minutes old
 (30 minutes after a failed refresh). Values older than 30 minutes or past their reset are marked
 stale. The trusted worker runs as the current user, can read cc-remote's host configuration
-and usage cache, and can run `cc-remote usage` to refresh the limits. Setup explains this access and
+and usage cache, and can run `cc-remote usage` to refresh the limits; its buttons run
+`cc-remote update` and `cc-remote update --host-claude`. Setup explains this access and
 submits the Orca approval only after your consent. It requires macOS, Orca 1.4.248 or newer and an
 available Orca desktop window; missing prerequisites skip the optional plugin. Setup does not
 automatically enable a disabled plugin or replace a newer installed version.
@@ -350,6 +363,8 @@ cc-remote [--host <host>] claude <args...>   stand in for `claude` under an Agen
 cc-remote [--host <host>] usage              the remote Claude's limits and the last session's tokens
 cc-remote [--host <host>] setup [--check]    set up this machine, the server and Orca; see Setup
 cc-remote [--host <host>] update [--check]   build the source checkout and switch to it; see Update
+cc-remote [--host <host>] update --host-claude [--check]
+                                             update claude on the server; see Update
 cc-remote --version | --help
 ```
 

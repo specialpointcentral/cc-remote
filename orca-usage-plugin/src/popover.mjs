@@ -1,4 +1,4 @@
-/** Owns only the popover process started by this plugin; `onAction` gets its buttons ("refresh", "update"). */
+/** Owns only the popover process started by this plugin; `onAction` gets its buttons ("refresh", "update", "host-claude-update"). */
 export function createPopover(launch, onAction) {
   let child;
   let opening;
@@ -39,7 +39,7 @@ export function createPopover(launch, onAction) {
         for (let n; (n = buffer.indexOf('\n')) >= 0;) {
           const line = buffer.slice(0, n);
           buffer = buffer.slice(n + 1);
-          try { const action = JSON.parse(line)?.action; if (action === 'refresh' || action === 'update') onAction(action); } catch {}
+          try { const action = JSON.parse(line)?.action; if (action === 'refresh' || action === 'update' || action === 'host-claude-update') onAction(action); } catch {}
         }
       });
       update(state);

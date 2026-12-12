@@ -22,7 +22,9 @@ export const TEAMS_OFF = ' [--settings] [{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT
  *
  * - FAKE_REFUSE_SHARED: refuse a session on a shared connection, as a master at sshd's MaxSessions;
  * - FAKE_NOISE: print a line on stdout and one on stderr before the command, as a chatty login shell;
- * - FAKE_CLAUDE_VERSION: what claude --version prints;
+ * - FAKE_CLAUDE_VERSION: what claude --version prints, until a `claude update` sets another;
+ * - FAKE_CLAUDE_UPDATE: `claude update` updates to this version (kept in the host's home), or with
+ *   `fail` fails as a download that broke off;
  * - FAKE_MASTER=up|stale: a shared connection is there for `ssh -O check` (else none), and when
  *   stale it never runs `true`;
  * - FAKE_SSH_DOWN: every connection that names ControlPath=none fails, as with no network;
@@ -110,7 +112,14 @@ exec sh -c "$1"
   chmodSync(ssh, 0o755);
   const claude = join(home, ".local", "bin", "claude");
   writeFileSync(claude, String.raw`#!/bin/sh
-case "$1" in --version|-v) echo "${"$"}{FAKE_CLAUDE_VERSION:-2.1.323} (Claude Code)"; exit 0;; esac
+case "$1" in --version|-v) v=$(cat "$HOME/.fake-claude-version" 2>/dev/null); echo "${"$"}{v:-${"$"}{FAKE_CLAUDE_VERSION:-2.1.323}} (Claude Code)"; exit 0;; esac
+if [ "$1" = update ] && [ -n "$FAKE_CLAUDE_UPDATE" ]; then
+  [ "$FAKE_CLAUDE_UPDATE" = fail ] && { echo "Error: failed to download the update" >&2; exit 1; }
+  echo "Current version: $("$0" --version)"
+  echo "$FAKE_CLAUDE_UPDATE" > "$HOME/.fake-claude-version"
+  echo "Successfully updated to version $FAKE_CLAUDE_UPDATE"
+  exit 0
+fi
 if [ "$1 $2" = "auth status" ] && [ -n "$FAKE_AUTH_STATUS" ]; then
   case "$FAKE_AUTH_STATUS" in
     in) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"me@example.com","subscriptionType":"max"}'; exit 0;;

@@ -12,7 +12,8 @@ test('opens one popover, streams updates, handles refresh and closes on a second
   child.kill = () => { child.emit('exit', 0); return true; };
   let launches = 0;
   let refreshes = 0;
-  const popover = createPopover(async () => { launches++; return child; }, () => { refreshes++; });
+  const actions = [];
+  const popover = createPopover(async () => { launches++; return child; }, (action) => { actions.push(action); if (action === 'refresh') refreshes++; });
   await popover.toggle({ rows: [{ label: 'Fable', used: 42 }] });
   popover.update({ rows: [{ label: 'Fable', used: 43 }] });
   assert.equal(launches, 1);
@@ -20,6 +21,9 @@ test('opens one popover, streams updates, handles refresh and closes on a second
   assert.equal(JSON.parse(lines[1]).rows[0].used, 43);
   child.stdout.write('{"action":"refresh"}\n');
   assert.equal(refreshes, 1);
+  // The buttons: cc-remote's update and the remote claude's; anything else isn't passed on.
+  child.stdout.write('{"action":"update"}\n{"action":"host-claude-update"}\n{"action":"rm -rf"}\n');
+  assert.deepEqual(actions, ['refresh', 'update', 'host-claude-update']);
   await popover.toggle({ rows: [] });
   assert.equal(popover.isOpen(), false);
   popover.stop();

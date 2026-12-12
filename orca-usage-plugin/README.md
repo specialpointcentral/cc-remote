@@ -14,6 +14,10 @@ the window, orange over it, red over it by 60% of the headroom left (half the wi
 orange, over 80% red). A limit whose window length or reset isn't known takes the server's own grading,
 else the fixed 50%/80% scale. When cc-remote's source checkout has a newer build, the status-bar icon
 turns into a download arrow and the popover has an Update button, which runs `cc-remote update`.
+Likewise when the remote claude has a newer release on its update channel (which `cc-remote usage`
+checks at most hourly): its button runs `cc-remote update --host-claude`, which runs `claude update`
+on the server. A server with a wake hook that is stopped isn't started for this; the popover says
+to start it with a chat message first.
 
 The plugin's runtime files are bundled into cc-remote. Run `cc-remote setup` to check Orca and
 choose whether to install it, or use `cc-remote setup --yes --orca-plugin install` to explicitly

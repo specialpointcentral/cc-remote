@@ -180,6 +180,13 @@ Claude Command 指向 `~/.local/bin/cc-remote`，因此永远不需要修改。�
 太旧时，更新会停止（服务器连不上时，`--skip-host-check` 可以照样切换）。旧版本在没有任何进程使用后才会
 删除，上一个版本会保留以便 `--rollback`。没有你在终端里确认或在插件里点击，cc-remote 不会自行更新。
 
+**服务器上的 claude。** `cc-remote update --host-claude` 会在中心服务器上运行 `claude update`，按它设置里的更新渠道
+（`autoUpdatesChannel`，没设时为 `latest`），然后重新读取版本，供 Orca 的版本探测使用。`--host-claude --check`
+只说明这个渠道有没有新版本。服务器上正在运行的会话继续用启动时的 claude，新开的才用新版本。配置了唤醒钩子
+且已停机的服务器不会因此开机：更新以状态码 75 退出，并提示先发一条聊天消息让它开机。`cc-remote usage`
+最多每小时检查一次渠道（`CC_REMOTE_NO_UPDATE_CHECK=1` 可关闭），`doctor` 在有新版本时会说明，Orca 用量插件
+里也有对应的按钮。
+
 ## 查看用量
 
 在终端运行 `cc-remote usage`，会通过远端 Claude 查询这个账号的套餐实际有哪些限额，以及各自的用量和重置时间：
@@ -192,12 +199,14 @@ Claude Command 指向 `~/.local/bin/cc-remote`，因此永远不需要修改。�
 Orca 1.4.248 及以上可安装 [`orca-usage-plugin/`](orca-usage-plugin/)，在状态栏单独显示远程 Claude
 的头条限额，也就是服务器选出的那一行：通常是五小时会话，没有五小时窗口的套餐则是某个每周限额。在 macOS 上
 点击条目会打开紧凑浮层，为套餐的每一项限额显示一条进度条、距离重置的时间以及最近完成会话的 Token 明细。
-首次打开需要本机 Swift 编译器生成浮层程序；弹窗目前仅支持 macOS。进度条按服务器对每项限额的评级着色
-（正常、警告、严重）；只有从不带评级的旧格式数据读出的限额，才按使用速度着色，与 Claude 状态栏的算法一致。点击打开时会通过 `cc-remote usage` 刷新远端额度，
+首次打开需要本机 Swift 编译器生成浮层程序；弹窗目前仅支持 macOS。进度条按使用速度着色，与 Claude 状态栏的算法一致：
+不超过窗口已过时间对应的平均进度时为正常色，超过就变橙，超出部分达到剩余空间的 60% 就变红。不知道窗口长度
+或重置时间的限额，改用服务器自己的评级（正常、警告、严重）。cc-remote 源码有新版本，或服务器上的 claude
+在它的渠道有新版本时，状态栏图标会变成下载箭头，浮层里各有一个更新按钮。点击打开时会通过 `cc-remote usage` 刷新远端额度，
 最多每分钟一次；平时用正常对话的 SDK 事件更新额度，显示的数据超过 20 分钟时插件也会自动刷新
 （刷新失败后间隔 30 分钟）。超过 30 分钟或重置时间已过会标为过期。
 插件是以当前用户权限运行的本机可信 worker，可读取 cc-remote 的主机配置和用量缓存，也可运行
-`cc-remote usage` 刷新额度。setup 会先说明权限，并在用户同意后向 Orca 提交授权。需要 macOS、
+`cc-remote usage` 刷新额度；它的按钮会运行 `cc-remote update` 和 `cc-remote update --host-claude`。setup 会先说明权限，并在用户同意后向 Orca 提交授权。需要 macOS、
 Orca 1.4.248 及以上和可用的 Orca 桌面窗口；缺少条件时跳过插件，不影响 cc-remote 本身的安装。
 已禁用的插件不会被自动启用，已安装的较新版本也不会被覆盖。
 
@@ -303,6 +312,8 @@ cc-remote [--host <host>] claude <args...>   在内嵌 Agent SDK 的应用（如
 cc-remote [--host <host>] usage              远端 Claude 的额度和最近一个会话的 Token 用量
 cc-remote [--host <host>] setup [--check]    设置本机、服务器和 Orca；见“设置”
 cc-remote [--host <host>] update [--check]   编译源码目录并切换过去；见“更新”
+cc-remote [--host <host>] update --host-claude [--check]
+                                             更新服务器上的 claude；见“更新”
 cc-remote --version | --help
 ```
 

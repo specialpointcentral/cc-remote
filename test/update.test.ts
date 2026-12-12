@@ -273,7 +273,7 @@ describe("cc-remote update", () => {
     let r = await update(h);
     expect(r.code).toBe(1);
     expect(r.out).toContain("older than the 2.1.400 cc-remote needs");
-    expect(r.out).toContain("Not switched: update claude on central, then run `cc-remote update` again.");
+    expect(r.out).toContain("Not switched: update claude on central (cc-remote update --host-claude), then run `cc-remote update` again.");
     expect(current(h)).toBe("0.2.0");
     r = await update(h, ["--skip-host-check"]);
     expect(r.code).toBe(1);

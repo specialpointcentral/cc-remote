@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import activate, { coalesce, deactivate, formatLimits, formatLimitStatus, formatPanel, formatStatus, limitRows, limitsDue, paceLevel, refreshDue, rowLabel } from './worker.mjs';
+import activate, { coalesce, deactivate, formatLimits, formatLimitStatus, formatPanel, formatStatus, hostClaudeInfo, limitRows, limitsDue, olderVersion, paceLevel, readHostClaude, refreshDue, rowLabel } from './worker.mjs';
 
 const now = Date.parse('2026-11-19T12:00:00Z');
 const recent = new Date(now - 60_000).toISOString();
@@ -252,5 +252,68 @@ test('offers a newer cc-remote build only while it is about the installed one', 
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('offers the remote claude update while its channel has a newer release, on the item as cc-remote\'s is', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccr-plugin-claude-'));
+  try {
+    const key = (host) => createHash('sha256').update(host).digest('hex').slice(0, 24);
+    const save = (host, status) => writeFileSync(join(dir, `host-claude-v1-${key(host)}.json`), JSON.stringify(status), { mode: 0o600 });
+    assert.equal(readHostClaude(dir, 'central'), null);
+    save('central', { host: 'central', current: '2.1.337', channel: 'latest', latest: '2.1.346', checkedAt: 1 });
+    // Another host's file under this host's name is not this host's.
+    save('other', { host: 'central', current: '2.1.1', channel: 'latest', latest: '2.1.346', checkedAt: 1 });
+    assert.equal(readHostClaude(dir, 'other'), null);
+    const status = readHostClaude(dir, 'central');
+    const info = hostClaudeInfo(status);
+    assert.deepEqual(info, { current: '2.1.337', latest: '2.1.346', channel: 'latest', available: true, state: 'idle', message: null });
+    const rows = formatLimits([], now);
+    assert.deepEqual([formatLimitStatus(rows, null, info).icon, formatLimitStatus(rows, null, info).tooltip], ['download', '点击查看远程 Claude 用量 · 远端 Claude 可更新']);
+    assert.equal(formatLimitStatus(rows, { current: 'a', latest: 'b' }, info).tooltip, '点击查看远程 Claude 用量 · cc-remote 和 远端 Claude 可更新');
+    assert.equal(formatStatus(formatPanel(undefined, undefined, now), null, info).icon, 'download');
+    // Up to date: nothing to offer, unless the button has something to say.
+    const current = { ...status, current: '2.1.346' };
+    assert.equal(hostClaudeInfo(current), null);
+    assert.equal(formatLimitStatus(rows, null, hostClaudeInfo(current)).icon, 'gauge');
+    assert.deepEqual(hostClaudeInfo(current, { state: 'done', message: 'central 上的 claude：2.1.337 → 2.1.346' }),
+      { current: '2.1.346', latest: '2.1.346', channel: 'latest', available: false, state: 'done', message: 'central 上的 claude：2.1.337 → 2.1.346' });
+    // The channel couldn't be read: nothing to compare with.
+    assert.equal(hostClaudeInfo({ host: 'central', current: '2.1.337', channel: 'latest', checkedAt: 1 }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('versions compare as cc-remote compares them', () => {
+  assert.equal(olderVersion('2.1.337', '2.1.346'), true);
+  assert.equal(olderVersion('2.1.346', '2.1.337'), false);
+  assert.equal(olderVersion('2.1.99', '2.1.100'), true);
+  assert.equal(olderVersion('2.1.346', '2.1.346'), false);
+  assert.equal(olderVersion('2.2.0', '2.1.999'), false);
+});
+
+test('the worker puts the remote claude\'s newer release on the status bar and in the popover\'s state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccr-plugin-claude-worker-'));
+  const previousDir = process.env.CC_REMOTE_USAGE_CACHE_DIR;
+  const previousHost = process.env.CC_REMOTE_HOST;
+  process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+  process.env.CC_REMOTE_HOST = 'central';
+  const observedAt = new Date().toISOString();
+  const key = createHash('sha256').update('central').digest('hex').slice(0, 24);
+  writeFileSync(join(dir, `limits-usage-v1-${key}.json`), JSON.stringify({ host: 'central', observedAt, source: 'server', rows: [
+    { kind: 'weekly_all', group: 'weekly', usedPercent: 1, resetsAt: null, observedAt, severity: 'normal', active: true },
+  ] }), { mode: 0o600 });
+  writeFileSync(join(dir, `host-claude-v1-${key}.json`), JSON.stringify({ host: 'central', current: '2.1.337', channel: 'latest', latest: '2.1.346', checkedAt: Date.now() }), { mode: 0o600 });
+  try {
+    const published = new Promise((resolve) => activate({ host: { call: async (_method, value) => resolve(value) } }));
+    const status = await published;
+    assert.equal(status.icon, 'download');
+    assert.equal(status.tooltip, '点击查看远程 Claude 用量 · 远端 Claude 可更新');
+  } finally {
+    deactivate();
+    if (previousDir === undefined) delete process.env.CC_REMOTE_USAGE_CACHE_DIR; else process.env.CC_REMOTE_USAGE_CACHE_DIR = previousDir;
+    if (previousHost === undefined) delete process.env.CC_REMOTE_HOST; else process.env.CC_REMOTE_HOST = previousHost;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

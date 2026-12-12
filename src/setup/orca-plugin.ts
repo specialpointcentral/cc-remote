@@ -126,7 +126,7 @@ export async function checkAndInstallUsagePlugin(ctx: Ctx, rpc: PluginRpc, versi
     return pluginCheck("warn", detail, [t("Install: cc-remote setup --orca-plugin install", "安装：cc-remote setup --orca-plugin install")]);
   }
 
-  ctx.progress.say(`        ${t("The usage plugin runs local code with this user's permissions, reads cc-remote's usage cache, and can run cc-remote usage to refresh it.", "用量插件以本机当前用户权限运行，读取 cc-remote 用量缓存，并可运行 cc-remote usage 刷新额度。")}`);
+  ctx.progress.say(`        ${t("The usage plugin runs local code with this user's permissions, reads cc-remote's usage cache, and can run cc-remote usage to refresh it; when you click its buttons, cc-remote update, or cc-remote update --host-claude to run claude update on the central server.", "用量插件以本机当前用户权限运行，读取 cc-remote 用量缓存，并可运行 cc-remote usage 刷新额度；你点击它的按钮时，还会运行 cc-remote update，或运行 cc-remote update --host-claude 在中心服务器上执行 claude update。")}`);
   if (decision === "ask-no" && !(await ctx.prompt.yesNo(t("Install the bundled Orca usage plugin?", "安装随 cc-remote 提供的 Orca 用量插件？"), false))) {
     return pluginCheck("info", t("plugin installation declined", "已跳过插件安装"));
   }

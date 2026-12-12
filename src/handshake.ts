@@ -71,13 +71,28 @@ export function rememberHandshake(host: string, cwd: string, kind: Handshake, re
 }
 
 /**
+ * What claude reads at launch from an initialize request under --await-initialize, and the field
+ * of its answer that says it did. The SDK ends a session whose answer leaves one out for a field it
+ * sent, taking the claude for one too old to read it.
+ */
+const READ_AT_LAUNCH: [string, string][] = [
+  ["mcpServers", "mcp_servers_applied"],
+  ["settings", "settings_applied"],
+  ["disallowedTools", "disallowed_tools_applied"],
+  ["managedSettings", "managed_settings_applied"],
+  ["additionalDirectories", "additional_directories_applied"],
+];
+
+/**
  * A remembered initialize answer made to fit this request: what it says about the request itself
- * (whether its hooks were registered, its plugins loaded) is said of this one, as claude would.
+ * (whether its hooks were registered, its plugins loaded, what it sent for the launch read) is said
+ * of this one, as claude would. claude does read them: the request goes to it first when it starts.
  */
 export function initializeAnswer(cached: Record<string, unknown>, request: Record<string, any>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(cached)) if (!k.endsWith("_applied") && !k.endsWith("_parked")) out[k] = v;
   if (request.hooks && typeof request.hooks === "object" && Object.keys(request.hooks).length) out.hooks_applied = true;
   if (Array.isArray(request.plugins) && request.plugins.length) out.plugins_applied = true;
+  for (const [field, applied] of READ_AT_LAUNCH) if (request[field] !== undefined) out[applied] = true;
   return out;
 }

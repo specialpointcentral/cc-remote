@@ -119,6 +119,14 @@ describe("handshake cache", () => {
     expect(initializeAnswer(cached, {})).toEqual({ commands: [] });
     expect(initializeAnswer(cached, { hooks: { PreToolUse: [{}] }, plugins: [{ type: "local", path: "p" }] })).toEqual({ commands: [], hooks_applied: true, plugins_applied: true });
   });
+
+  test("and what it sent for claude to read at launch: without it said, the SDK ends the session, taking claude for one too old", () => {
+    const cached = { commands: [], claude_code_version: "2.1.337", mcp_servers_applied: false, settings_applied: true };
+    expect(initializeAnswer(cached, { mcpServers: {}, settings: { a: 1 }, disallowedTools: ["X"] })).toEqual({
+      commands: [], claude_code_version: "2.1.337", mcp_servers_applied: true, settings_applied: true, disallowed_tools_applied: true,
+    });
+    expect(initializeAnswer(cached, {})).toEqual({ commands: [], claude_code_version: "2.1.337" });
+  });
 });
 
 describe("syntheticTurn", () => {
@@ -292,6 +300,22 @@ exit 70`);
     expect(host.calls()).toEqual([]);
     expect(logged(wakeLog)).toEqual([]);
     expect(logged(claudeLog)).toEqual([]);
+  }, SPAWNS);
+
+  test("Orca's MCP servers in the initialize request: a stopped host's remembered answer says they were taken; claude gets them bridged here", async () => {
+    managed();
+    reset({ stopped: true, mode: "ready" });
+    // Orca 1.4.304 sends its servers in the request once claude is 2.1.326 or later, with --await-initialize.
+    const s = session({}, [...ORCA, "--await-initialize"]);
+    const init = await s.answer(s.request({ subtype: "initialize", hooks: {}, mcpServers: { "orca-local": { type: "stdio", command: join(dir, "no-such-orca-mcp") } } }));
+    expect(init.response.subtype).toBe("success");
+    expect(init.response.response.mcp_servers_applied).toBe(true);
+    expect(host.calls()).toEqual([]);
+    s.user("first");
+    await s.result("ran: first");
+    // The host's claude gets the request first, with the server served here and not named for it to start.
+    expect(logged(claudeLog).filter((l) => /^(request|servers) /.test(l)).slice(0, 2)).toEqual(["request initialize", "servers mcp= sdk=cc,orca-local"]);
+    expect(await s.close()).toBe(0);
   }, SPAWNS);
 
   test("the first message wakes the host once, and runs there once, after the handshake and settings it was opened with", async () => {

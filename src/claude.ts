@@ -6,7 +6,7 @@ import { grantsSession } from "./grants";
 import { sessionHooks } from "./hooks";
 import type { HostProcess } from "./host-process";
 import type { LazyHost } from "./lazy";
-import { type Initialize, notAllApplied, readInitialize } from "./initialize";
+import { type Initialize, initializeApplied, readInitialize } from "./initialize";
 import { localMcpServers } from "./mcp";
 import { environment } from "./prompt";
 import { proxy } from "./proxy";
@@ -85,7 +85,7 @@ export async function claudeCompat(host: string, argv: string[]): Promise<void> 
     process.exit(1);
   }
 
-  // With pluginDelivery: 'initialize' the plugins are in the SDK's first request: read it first.
+  // With pluginDelivery or mcpServersDelivery: 'initialize' they are in the SDK's first request: read it first.
   let listed: ReturnType<typeof hostPluginList> | undefined;
   const init: Initialize | undefined = stream && argv.includes("--await-initialize")
     ? await readInitialize(process.stdin, (list) => (listed = hostPluginList(list, cwd)).plugins)
@@ -114,8 +114,9 @@ export async function claudeCompat(host: string, argv: string[]): Promise<void> 
   process.on("exit", () => closing.abort());
   // Shared by the tools and the stream: the shell's directory, and the host's own files.
   const ws = workspace(cwd);
-  // The command line's servers win over the local config's, as the ACP client's do.
-  const servers = { ...bridgeAll({ ...local, ...plan.mcpServers }, cwd, closing.signal), cc: localTools(ws) };
+  // The command line's servers, or the initialize request's in their place, win over the local
+  // config's, as the ACP client's do.
+  const servers = { ...bridgeAll({ ...local, ...plan.mcpServers, ...init?.mcpServers }, cwd, closing.signal), cc: localTools(ws) };
   // The hooks of this machine's settings: run here, or by the host claude through its --settings.
   const hooks = sessionHooks(cwd, plan.args, ws);
   const claudeEnv = { ...env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" };
@@ -125,11 +126,13 @@ export async function claudeCompat(host: string, argv: string[]): Promise<void> 
   // After the launch, so the check's start (its git processes) doesn't hold up ssh's.
   void refreshUpdateStatus();
   const session = { host, cwd, hostDir: hostDir(cwd), mode: plan.mode, dirs: plan.addDirs, ws, sessionId: grantsSession(plan.args), hooks };
-  const notAll = init?.id && listed?.leftOut ? notAllApplied(init.id) : undefined;
+  // What claude never saw of the initialize request to answer for: plugins left out, servers bridged here.
+  const applied = { ...(listed?.leftOut ? { plugins_applied: false } : {}), ...(init?.mcpServers ? { mcp_servers_applied: true } : {}) };
+  const patch = init?.id && Object.keys(applied).length ? initializeApplied(init.id, applied) : undefined;
   const sdk = proxy(asChild(child), session, (toClaude) => {
     const layer = sdkHost(servers, prompt, toClaude);
-    if (!notAll) return layer;
-    return { inbound: layer.inbound, outbound: (line) => { const out = layer.outbound(line); return out === null ? null : notAll(out); } };
+    if (!patch) return layer;
+    return { inbound: layer.inbound, outbound: (line) => { const out = layer.outbound(line); return out === null ? null : patch(out); } };
   });
   (init?.input ?? process.stdin).pipe(sdk.stdin);
   sdk.stdout.pipe(process.stdout);

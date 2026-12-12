@@ -1,8 +1,8 @@
 """A claude that speaks stream-json as the real one does for an SDK, for test/fakehost.ts.
 
 It answers `initialize`, `get_settings` and the setters, and runs each user message once,
-answering `ran: <text>`. $FAKE_CLAUDE_STREAM gets a line for its start, each request and each
-message it runs, so a test can count what reached the host. With --replay-user-messages it
+answering `ran: <text>`. $FAKE_CLAUDE_STREAM gets a line for its start, each request, the MCP
+servers each initialize names, and each message it runs, so a test can count what reached the host. With --replay-user-messages it
 echoes each message it takes; with CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 it says when it runs.
 """
 import json
@@ -83,6 +83,10 @@ for line in sys.stdin:
             }
             if request.get("hooks"):
                 response["hooks_applied"] = True
+            # As claude 2.1.326 and later: servers sent in the request are read only at launch.
+            if "mcpServers" in request:
+                response["mcp_servers_applied"] = "--await-initialize" in args
+            note("servers", "mcp=" + ",".join(sorted(request.get("mcpServers") or {})), "sdk=" + ",".join(sorted(request.get("sdkMcpServers") or [])))
             out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": response,
                                                           "pending_permission_requests": [], "pending_user_dialog_requests": []}})
         elif subtype == "get_settings":

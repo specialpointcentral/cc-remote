@@ -7,7 +7,7 @@ import { PassThrough, type Readable } from "node:stream";
 import { hostLaunch, hostPluginList, hostPlugins } from "../src/args";
 import { forwardedEnv } from "../src/claude";
 import { initialize, sdkHost } from "../src/control";
-import { notAllApplied, readInitialize } from "../src/initialize";
+import { initializeApplied, readInitialize } from "../src/initialize";
 import { hostTools, REMOVED } from "../src/names";
 import { remote } from "../src/options";
 import { mirrorKey, projectsDir } from "../src/sessions";
@@ -217,12 +217,30 @@ describe("pluginDelivery: initialize", () => {
     expect(hostPluginList("not a list", cwd)).toEqual({ plugins: [], uploads: [], leftOut: 0 });
   });
 
-  test("when a plugin was left out, claude's answer to that request says they aren't all loaded, once", () => {
+  test("with mcpServersDelivery: initialize, the servers come out of the request, to be bridged here", async () => {
+    const mcpServers = { orca: { type: "stdio" as const, command: "/local/orca-mcp", env: { TOKEN: "t" } }, web: { type: "http" as const, url: "http://127.0.0.1:9/mcp" } };
+    const servers = { type: "control_request", request_id: "init-2", request: { subtype: "initialize", hooks: {}, mcpServers } };
+    for (const size of [1, 7, 4096]) {
+      const got = await read(`${JSON.stringify(servers)}\n${after}`, size, () => { throw new Error("no plugins listed"); });
+      expect([got.id, got.mcpServers]).toEqual(["init-2", mcpServers]);
+      expect(got.text).toBe(`${JSON.stringify({ ...servers, request: { subtype: "initialize", hooks: {} } })}\n${after}`);
+    }
+    // With plugins as well: both are done to the one request.
+    const both = await read(`${JSON.stringify({ ...request, request: { ...request.request, mcpServers } })}\n`, 64);
+    expect(both.mcpServers).toEqual(mcpServers);
+    expect(JSON.parse(both.text).request).toEqual({ ...request.request, plugins: onHost(plugins) });
+    // An empty set is still a set the request named, and the answer must say it was taken.
+    expect((await read(`${JSON.stringify({ ...servers, request: { subtype: "initialize", mcpServers: {} } })}\n`, 64)).mcpServers).toEqual({});
+  });
+
+  test("claude's answer to that request says what cc-remote did for it, once: a plugin left out, servers taken", () => {
     const answer = (id: string) => JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id, response: { commands: [], plugins_applied: true } } });
-    const patch = notAllApplied("init-1");
+    const patch = initializeApplied("init-1", { plugins_applied: false });
     expect(patch(answer("init-10"))).toBe(answer("init-10"));
     expect(JSON.parse(patch(answer("init-1"))).response.response).toEqual({ commands: [], plugins_applied: false });
     expect(patch(answer("init-1"))).toBe(answer("init-1"));
+    const both = initializeApplied("init-1", { plugins_applied: false, mcp_servers_applied: true });
+    expect(JSON.parse(both(answer("init-1"))).response.response).toEqual({ commands: [], plugins_applied: false, mcp_servers_applied: true });
   });
 
   test("under claude-agent-acp the SDK is told to send them as flags", async () => {
@@ -480,6 +498,35 @@ describe("cc-remote claude", () => {
     proc.stdin.write(`${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: { plugins_applied: true } } })}\n`);
     const answer = JSON.parse(await out.find((l) => l.includes('"control_response"') && l.includes('"init-1"')));
     expect(answer.response.response).toEqual({ plugins_applied: false });
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
+  }, SPAWNS);
+
+  test("with mcpServersDelivery: initialize (Orca 1.4.304 on), the request's servers are bridged here, and the answer says so", async () => {
+    host.reset();
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "main.ts"), "--host", "box", "claude", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--await-initialize"], {
+      cwd: join(dir, "work-entry"),
+      env: { ...Bun.env, ...host.env, ...home.env, CC_REMOTE_RECONNECT_GRACE: "0" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const out = reader(proc.stdout);
+    // A local command, with a secret in its env: neither may reach the host.
+    const mcpServers = { "orca-local": { type: "stdio", command: join(dir, "no-such-orca-mcp"), env: { ORCA_TOKEN: "local-secret" } } };
+    proc.stdin.write(`${JSON.stringify({ type: "control_request", request_id: "init-3", request: { subtype: "initialize", mcpServers } })}\n`);
+    const args = await out.find((l) => l.startsWith("ARGS"));
+    expect(args).toContain("[--await-initialize]");
+    const line = await out.find((l) => l.includes('"control_request"') && l.includes('"init-3"'));
+    expect(line).not.toContain("local-secret");
+    const request = JSON.parse(line).request;
+    expect(request.mcpServers).toBeUndefined();
+    // Served here through the SDK channel, as the servers of --mcp-config are.
+    expect(request.sdkMcpServers).toEqual(expect.arrayContaining(["orca-local", "cc"]));
+    // claude, never sent them, doesn't say it read them; cc-remote says so for it.
+    proc.stdin.write(`${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "init-3", response: { claude_code_version: "2.1.337" } } })}\n`);
+    const answer = JSON.parse(await out.find((l) => l.includes('"control_response"') && l.includes('"init-3"')));
+    expect(answer.response.response).toEqual({ claude_code_version: "2.1.337", mcp_servers_applied: true });
     proc.stdin.end();
     expect(await proc.exited).toBe(0);
   }, SPAWNS);

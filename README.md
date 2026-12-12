@@ -534,7 +534,10 @@ project's `.mcp.json` servers that you have approved (in `~/.claude/settings.jso
 `.claude/settings.local.json`, or by approving them in a local `claude`). They run on your
 machine and reach claude the same way as your client's. When names clash, your client's server
 wins over your local config's, and either one wins over a server of the same name on the host.
-An http or sse server that needs OAuth offers an `authenticate` tool until you log in. Calling it
+A client's servers come as `--mcp-config` or, with the SDK's `mcpServersDelivery: 'initialize'`
+(Orca 1.4.304 and later, for a claude of 2.1.326 or later), in its first request: cc-remote takes
+them out of that request, so their commands, env and headers never reach the server, and answers
+for claude that they were read. An http or sse server that needs OAuth offers an `authenticate` tool until you log in. Calling it
 opens the login page in your local browser, takes the redirect on `localhost`, and then the
 server's real tools appear. The tokens are kept in `~/.config/cc-remote/mcp-auth/`, separately
 from Claude Code's.

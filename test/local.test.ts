@@ -77,6 +77,43 @@ async function oauthServer() {
   return { port, stop: () => http.close() };
 }
 
+describe("bridged headers", () => {
+  test("`${VAR}` in a server's config is expanded here, as claude would: Orca's MCP token in its header", async () => {
+    // A server that, like Orca's, answers only the real token, and 401 to anything else.
+    const app = express();
+    const seen: (string | undefined)[] = [];
+    app.post("/mcp", express.json(), async (req, res) => {
+      seen.push(req.headers.authorization);
+      if (req.headers.authorization !== "Bearer s3cret") return void res.status(401).end();
+      const mcp = new McpServer({ name: "orca", version: "1" });
+      mcp.registerTool("hello", { description: "says hi" }, async () => ({ content: [{ type: "text", text: "hi" }] }));
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      await mcp.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    });
+    const http = createServer(app);
+    await new Promise<void>((done) => http.listen(0, "127.0.0.1", done));
+    const port = (http.address() as AddressInfo).port;
+    process.env.CCR_TEST_MCP_TOKEN = "s3cret";
+    try {
+      const config = { type: "http" as const, url: `http://127.0.0.1:${port}/mcp`, headers: { authorization: "Bearer ${CCR_TEST_MCP_TOKEN}", "x-unset": "${CCR_TEST_UNSET:-none}" } };
+      const { instance } = bridgeAll({ orca: config }, dir).orca as { instance: McpServer };
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "claude", version: "1" });
+      await instance.connect(a);
+      await client.connect(b);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["hello"]);
+      expect(seen.every((h) => h === "Bearer s3cret")).toBe(true);
+      // The config as given is left as it was.
+      expect(config.headers.authorization).toBe("Bearer ${CCR_TEST_MCP_TOKEN}");
+      await client.close();
+    } finally {
+      delete process.env.CCR_TEST_MCP_TOKEN;
+      http.close();
+    }
+  }, 15_000);
+});
+
 describe("bridged OAuth", () => {
   test("offers authenticate, logs in through the browser, then the real tools", async () => {
     const remote = await oauthServer();

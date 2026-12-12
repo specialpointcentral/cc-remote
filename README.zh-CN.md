@@ -452,7 +452,8 @@ cc-remote 还把这一项写进 claude 启动时的 settings，服务器自己�
 两者都优先于服务器上同名的服务器。
 客户端的服务器可以通过 `--mcp-config` 传来；SDK 用 `mcpServersDelivery: 'initialize'` 时
 （Orca 1.4.304 及以后，claude 为 2.1.326 及以后时），则放在它的第一个请求里。cc-remote 会把它们从这个请求里取出来，
-所以它们的命令、环境变量和请求头都不会发到服务器，并替 claude 回报已读取。需要 OAuth 的 http 或 sse 服务器在你登录前会提供一个 `authenticate` 工具。
+所以它们的命令、环境变量和请求头都不会发到服务器，并替 claude 回报已读取。
+和 claude 一样，cc-remote 会用会话的环境变量展开服务器配置里的 `${VAR}` 和 `${VAR:-default}`（Orca 用 `${ORCA_MCP_TOKEN}` 指代它的 MCP 令牌）。需要 OAuth 的 http 或 sse 服务器在你登录前会提供一个 `authenticate` 工具。
 调用它会在本机浏览器打开登录页，在 `localhost` 接收回调，之后服务器真正的工具就会出现。
 令牌保存在 `~/.config/cc-remote/mcp-auth/`，与 Claude Code 自己的分开。
 

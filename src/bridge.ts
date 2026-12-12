@@ -6,6 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { expand } from "./mcp";
 import { LocalOAuth, type OAuthOptions } from "./oauth";
 
 type Remote = Exclude<McpServerConfig, { type: "sdk" }>;
@@ -124,6 +125,8 @@ function bridge(name: string, config: Remote, cwd: string, signal?: AbortSignal)
 /** Every server in the session's config runs locally, so every one is bridged. */
 export function bridgeAll(servers: Record<string, McpServerConfig> = {}, cwd: string, signal?: AbortSignal) {
   return Object.fromEntries(
-    Object.entries(servers).map(([name, config]) => [name, config.type === "sdk" ? config : bridge(name, config as Remote, cwd, signal)]),
+    // claude expands `${VAR}` in the servers it is given; here, where they run, cc-remote does it for
+    // it, from the session's environment: Orca names its token as ${ORCA_MCP_TOKEN} in a header.
+    Object.entries(servers).map(([name, config]) => [name, config.type === "sdk" ? config : bridge(name, expand(config) as Remote, cwd, signal)]),
   );
 }

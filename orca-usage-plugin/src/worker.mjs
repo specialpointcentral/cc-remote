@@ -193,6 +193,18 @@ export function hostClaudeInfo(status, updating = { state: 'idle', message: null
   return { current: status?.current ?? '', latest: status?.latest ?? null, channel: status?.channel ?? 'latest', available, state: updating.state, message: updating.message };
 }
 
+/** How long the popover keeps saying how an update its button ran went, before it shows what is true now. */
+export const RESULT_SHOWN = 5 * 60_000;
+
+/**
+ * An update button's state: back to idle once its result (done, failed, stopped, partial) has been
+ * shown for RESULT_SHOWN, so the banner doesn't stay after the update is over. A run in progress stays.
+ */
+export function settled(updating, now = Date.now()) {
+  if (updating.state === 'idle' || updating.state === 'running') return updating;
+  return now - (updating.at ?? 0) > RESULT_SHOWN ? { state: 'idle', message: null } : updating;
+}
+
 /** What a command said last, for a one-line message. */
 const lastLine = (text) => String(text ?? '').trim().split('\n').map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, 120);
 
@@ -310,6 +322,8 @@ export default function activate(orca) {
   const refresh = coalesce(async () => {
     try {
       const host = hostName();
+      updating = settled(updating);
+      updatingClaude = settled(updatingClaude);
       const { account, model, session, limits } = readCache(dir, host);
       // The plan's own rows when cc-remote saved them, else the fixed windows an older one saved.
       const planRows = limitRows(limits);
@@ -317,7 +331,7 @@ export default function activate(orca) {
       const available = readUpdate(dir);
       const hostClaude = host ? hostClaudeInfo(readHostClaude(dir, host), updatingClaude) : null;
       const status = planRows ? formatLimitStatus(rows, available, hostClaude) : formatStatus(rows, available, hostClaude);
-      const update = available || updating.state !== 'idle' ? { current: available?.current ?? '', latest: available?.latest ?? '', ...updating } : null;
+      const update = available || updating.state !== 'idle' ? { current: available?.current ?? '', latest: available?.latest ?? '', state: updating.state, message: updating.message } : null;
       popoverState = { rows, tokens: session?.totals ?? null, querying, queryFailed, host, update, hostClaude };
       // Apart: the popover's countdowns change every minute, the status bar's text rarely.
       const statusText = JSON.stringify(status);
@@ -352,13 +366,13 @@ export default function activate(orca) {
     updating = { state: 'running', message: null };
     void refresh();
     void run(localBinary(), ['update', '--lang', 'zh'], { timeout: 20 * 60_000, windowsHide: true }).then(
-      () => { updating = { state: 'done', message: '已更新，新开的聊天将使用新版本' }; },
+      () => { updating = { state: 'done', message: '已更新，新开的聊天将使用新版本', at: Date.now() }; },
       (e) => {
         const said = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim().split('\n').filter(Boolean).at(-1)?.slice(0, 120);
         // 3: cc-remote switched and the plugin didn't follow; the retry's update then only does the plugin.
         updating = e.code === 3
-          ? { state: 'partial', message: said || '用量插件未更新' }
-          : { state: 'failed', message: said || '运行 cc-remote update 查看原因' };
+          ? { state: 'partial', message: said || '用量插件未更新', at: Date.now() }
+          : { state: 'failed', message: said || '运行 cc-remote update 查看原因', at: Date.now() };
       },
     ).finally(() => void refresh());
   };
@@ -371,12 +385,12 @@ export default function activate(orca) {
     updatingClaude = { state: 'running', message: null };
     void refresh();
     void run(localBinary(), ['update', '--host-claude', '--lang', 'zh'], { timeout: 15 * 60_000, windowsHide: true }).then(
-      ({ stdout }) => { updatingClaude = { state: 'done', message: lastLine(stdout) ?? '已更新，新开的聊天将使用新版本' }; },
+      ({ stdout }) => { updatingClaude = { state: 'done', message: lastLine(stdout) ?? '已更新，新开的聊天将使用新版本', at: Date.now() }; },
       (e) => {
         const said = lastLine(`${e.stdout ?? ''}\n${e.stderr ?? ''}`);
         updatingClaude = e.code === 75
-          ? { state: 'stopped', message: said ?? '服务器未开机：发一条聊天消息让它开机后再更新' }
-          : { state: 'failed', message: said ?? '运行 cc-remote update --host-claude 查看原因' };
+          ? { state: 'stopped', message: said ?? '服务器未开机：发一条聊天消息让它开机后再更新', at: Date.now() }
+          : { state: 'failed', message: said ?? '运行 cc-remote update --host-claude 查看原因', at: Date.now() };
       },
     ).finally(() => void refresh());
   };

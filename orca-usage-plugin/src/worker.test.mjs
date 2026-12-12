@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import activate, { coalesce, deactivate, formatLimits, formatLimitStatus, formatPanel, formatStatus, hostClaudeInfo, limitRows, limitsDue, olderVersion, paceLevel, readHostClaude, refreshDue, rowLabel } from './worker.mjs';
+import activate, { coalesce, deactivate, formatLimits, formatLimitStatus, formatPanel, formatStatus, hostClaudeInfo, limitRows, limitsDue, olderVersion, paceLevel, readHostClaude, refreshDue, RESULT_SHOWN, rowLabel, settled } from './worker.mjs';
 
 const now = Date.parse('2026-11-19T12:00:00Z');
 const recent = new Date(now - 60_000).toISOString();
@@ -283,6 +283,23 @@ test('offers the remote claude update while its channel has a newer release, on 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an update button\'s result is shown for a while, then the banner shows what is true now', () => {
+  const t = 1_000_000;
+  const idle = { state: 'idle', message: null };
+  assert.equal(settled(idle, t), idle);
+  // A run in progress is never dropped, however long it takes.
+  const running = { state: 'running', message: null };
+  assert.equal(settled(running, t + 60 * 60_000), running);
+  for (const state of ['done', 'failed', 'stopped', 'partial']) {
+    const result = { state, message: 'said', at: t };
+    assert.equal(settled(result, t + RESULT_SHOWN), result, state);
+    assert.deepEqual(settled(result, t + RESULT_SHOWN + 1), idle, state);
+  }
+  // Up to date after the button's update: once its result has been shown, no banner is left.
+  const current = { host: 'central', current: '2.1.346', channel: 'latest', latest: '2.1.346', checkedAt: 1 };
+  assert.equal(hostClaudeInfo(current, settled({ state: 'done', message: 'said', at: t }, t + RESULT_SHOWN + 1)), null);
 });
 
 test('versions compare as cc-remote compares them', () => {

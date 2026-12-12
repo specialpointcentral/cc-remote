@@ -55,12 +55,14 @@ describe("the usage plugin and cc-remote", () => {
 
   test("the plugin reads and shows the plan rows cc-remote saves, the server's headline on the status bar", () => {
     process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+    // A reset ahead of whenever the test runs: one past makes the rows stale, which the status bar says.
+    const resets_at = new Date(Date.now() + 3 * 86400_000).toISOString();
     usage.rememberFetchedUsage("host-a", {
       five_hour: null,
-      seven_day: { utilization: 1, resets_at: "2026-12-10T14:00:00Z" },
+      seven_day: { utilization: 1, resets_at },
       limits: [
-        { kind: "weekly_all", group: "weekly", percent: 1, resets_at: "2026-12-10T14:00:00Z", severity: "normal", is_active: false, scope: null },
-        { kind: "weekly_scoped", group: "weekly", percent: 2, resets_at: "2026-12-10T14:00:00Z", severity: "normal", is_active: true, scope: { model: { display_name: "Fable" } } },
+        { kind: "weekly_all", group: "weekly", percent: 1, resets_at, severity: "normal", is_active: false, scope: null },
+        { kind: "weekly_scoped", group: "weekly", percent: 2, resets_at, severity: "normal", is_active: true, scope: { model: { display_name: "Fable" } } },
       ],
     });
     // A session's event then moves the weekly row, as cc-remote sees it while chats run.

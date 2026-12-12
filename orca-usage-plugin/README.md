@@ -8,9 +8,11 @@ locally with Swift on first use and cached privately. The popover currently supp
 Clicking the status-bar item runs
 `cc-remote usage` to refresh quota (at most once a minute), and the plugin refreshes on its own once
 what it shows is 20 minutes old (30 minutes after a failure); quota data older than 30 minutes or
-past its reset is marked stale. The status-bar item shows the server's headline limit, and bars are coloured by the server's own
-grading of each limit; rows from an older cc-remote without it are coloured by pace, as the remote
-Claude status line does. When cc-remote's source checkout has a newer build, the status-bar icon
+past its reset is marked stale. The status-bar item shows the server's headline limit. Bars are coloured
+by pace, as the remote Claude status line does: plain at or under the even pace for the time gone in
+the window, orange over it, red over it by 60% of the headroom left (half the window gone: over 50% is
+orange, over 80% red). A limit whose window length or reset isn't known takes the server's own grading,
+else the fixed 50%/80% scale. When cc-remote's source checkout has a newer build, the status-bar icon
 turns into a download arrow and the popover has an Update button, which runs `cc-remote update`.
 
 The plugin's runtime files are bundled into cc-remote. Run `cc-remote setup` to check Orca and

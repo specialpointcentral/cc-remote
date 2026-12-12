@@ -140,25 +140,35 @@ test('an account without a five-hour window: its own rows, and the server\'s hea
   const status = formatLimitStatus(rows);
   assert.equal(status.text, '远程 Claude Fable 2%');
   assert.equal(status.tone, 'neutral');
-  // The headline is the server's pick, even beside a row more used and graded worse.
-  const busier = formatLimits([row('weekly_all', 'weekly', 50, { severity: 'warning' }), row('weekly_scoped', 'weekly', 2, { scope: 'Fable', severity: 'normal', active: true })], now);
+  // The headline is the server's pick, even beside a row more used and coloured worse.
+  const busier = formatLimits([row('weekly_all', 'weekly', 90, { severity: 'warning' }), row('weekly_scoped', 'weekly', 2, { scope: 'Fable', severity: 'normal', active: true })], now);
+  assert.equal(busier[0].level, 'high');
   assert.equal(formatLimitStatus(busier).text, '远程 Claude Fable 2%');
 });
 
-test('colours come from the server\'s grading, never the plugin\'s own; a five-hour headline needs no name', () => {
+test('colours follow pace, as the remote status line does, not the server\'s grading; a five-hour headline needs no name', () => {
   const rows = formatLimits([
     row('session', 'session', 12, { resetsAt: now + 4.9 * 3600_000, severity: 'critical', active: true }),
     row('weekly_all', 'weekly', 95, { severity: 'normal' }),
   ], now);
-  // By pace 12% of a fresh window would warn; the server says critical, and 95% of the week normal.
-  assert.deepEqual(rows.map((r) => [r.label, r.level]), [['5 小时会话', 'high'], ['每周 · 全部模型', 'ok']]);
+  // 6 minutes into five hours the pace is 2%: 12% is ahead of it, short of red (2 + 0.6 × 98 = 60.8%).
+  // Four days into the week the pace is 57.1%: 95% is past red (57.1 + 0.6 × 42.9 = 82.9%).
+  assert.deepEqual(rows.map((r) => [r.label, r.level]), [['5 小时会话', 'warn'], ['每周 · 全部模型', 'high']]);
   assert.equal(formatLimitStatus(rows).text, '远程 Claude 12%');
-  assert.equal(formatLimitStatus(rows).tone, 'danger');
+  assert.equal(formatLimitStatus(rows).tone, 'warning');
+  // At or under pace stays plain, whatever the server says.
+  assert.equal(formatLimits([row('weekly_all', 'weekly', 57, { severity: 'warning' })], now)[0].level, 'ok');
+});
+
+test('a row without a pace, its reset unknown or past or its window\'s length unknown, takes the server\'s grading', () => {
+  assert.equal(formatLimits([row('weekly_all', 'weekly', 5, { resetsAt: null, severity: 'critical' })], now)[0].level, 'high');
+  assert.equal(formatLimits([row('weekly_all', 'weekly', 95, { resetsAt: now - 1, severity: 'normal' })], now)[0].level, 'ok');
+  assert.equal(formatLimits([row('monthly_spend', 'monthly', 10, { severity: 'warning' })], now)[0].level, 'warn');
 });
 
 test('without a headline, the row most in trouble shows, then the most used; unknown kinds show as they are', () => {
   const rows = formatLimits([
-    row('weekly_all', 'weekly', 70, { severity: 'normal' }),
+    row('weekly_all', 'weekly', 50, { severity: 'normal' }),
     row('monthly_spend', 'monthly', 40, { scope: 'Claude Code', severity: 'warning' }),
     row('daily_messages', 'daily', 10, { severity: 'normal' }),
   ], now);
@@ -168,7 +178,7 @@ test('without a headline, the row most in trouble shows, then the most used; unk
   assert.equal(formatLimitStatus(calm).text, '远程 Claude Opus 55%');
 });
 
-test('rows cc-remote made from fixed windows, without grading, colour by pace for their group', () => {
+test('rows cc-remote made from fixed windows, without grading, colour by pace for their group, else the fixed scale', () => {
   const HOUR = 3600_000;
   const rows = formatLimits([row('session', 'session', 51, { resetsAt: now + 2.5 * HOUR })], now);
   assert.equal(rows[0].level, 'warn');

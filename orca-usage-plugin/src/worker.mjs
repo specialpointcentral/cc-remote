@@ -60,10 +60,22 @@ export function formatPanel(account, modelLimits, now = Date.now()) {
 
 const TONE = { ok: 'neutral', warn: 'warning', high: 'danger' };
 
-/** The server's grading of a row, as the bar colours: the plugin doesn't grade the server's rows itself. */
+/** The server's grading of a row, for a row whose pace can't be worked out. */
 const SEVERITY_LEVEL = { normal: 'ok', warning: 'warn', critical: 'high', error: 'high' };
-/** A group's window length, for pace colours of rows that came without the server's grading. */
+/** A group's window length, for the pace colours. */
 const GROUP_WINDOW = { session: FIVE_HOURS, weekly: WEEK };
+
+/**
+ * A row's colour: by pace, as the remote status line colours its 5h and 7d bars, when the row's
+ * window length is known and its reset is ahead. Otherwise the server's grading, else the fixed
+ * 50%/80% scale. The server grades by how much is used alone, so it says normal to a week half
+ * used on its first day.
+ */
+export function rowLevel(row, now = Date.now()) {
+  const windowMs = GROUP_WINDOW[row.group];
+  if (windowMs && typeof row.resetsAt === 'number' && row.resetsAt > now) return paceLevel(row.usedPercent, row.resetsAt, windowMs, now);
+  return SEVERITY_LEVEL[row.severity] ?? paceLevel(row.usedPercent, null, WEEK, now);
+}
 const GROUP_LABEL = { session: '会话', weekly: '每周' };
 
 const validRow = (r) => validWindow(r) && typeof r.kind === 'string' && r.kind && typeof r.group === 'string' && r.group;
@@ -90,16 +102,11 @@ export function rowLabel(row) {
 /** Its short name on the status bar, which names no row for the five-hour session. */
 const shortLabel = (row) => (!row.scope && row.kind === 'session' ? '' : row.scope ?? (row.kind === 'weekly_all' ? '每周' : rowLabel(row)));
 
-/**
- * The popover's rows: the plan's own, in the server's order, each coloured by the server's grading,
- * or by pace when cc-remote made the row from a fixed window and there is none.
- */
+/** The popover's rows: the plan's own, in the server's order, each coloured by rowLevel. */
 export function formatLimits(rows, now = Date.now()) {
   return rows.map((row) => {
     const stale = now - Date.parse(row.observedAt) > MAX_AGE || (typeof row.resetsAt === 'number' && row.resetsAt <= now);
-    const windowMs = GROUP_WINDOW[row.group];
-    const level = SEVERITY_LEVEL[row.severity] ?? paceLevel(row.usedPercent, windowMs ? row.resetsAt : null, windowMs ?? WEEK, now);
-    return { label: rowLabel(row), short: shortLabel(row), used: row.usedPercent, remaining: remainingTime(row.resetsAt, now), stale, level, active: row.active === true };
+    return { label: rowLabel(row), short: shortLabel(row), used: row.usedPercent, remaining: remainingTime(row.resetsAt, now), stale, level: rowLevel(row, now), active: row.active === true };
   });
 }
 

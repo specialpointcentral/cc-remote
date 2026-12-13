@@ -53,6 +53,9 @@ const PYTHONS = (() => {
  * which it leaves running, and "late", which answers the turn before it, writes more, and only
  * later answers itself. A control_response (a permission answer) gets a result; a "poke" ends the
  * line it starts with FAKE_PARTIAL. Its input goes to FAKE_IN, its output to FAKE_OUT as well.
+ * "bg", "queue", "ambient" and "left" play out background tasks as claude 2.1.346 reports them
+ * (background_tasks_changed, task_* notices, a turn of its own when one ends), with probes of the
+ * lease along the way.
  */
 const FAKE = join(dir, "claude.py");
 writeFileSync(FAKE, String.raw`
@@ -81,6 +84,18 @@ def say(obj, end="\n"):
     sys.stdout.write(line)
     sys.stdout.flush()
 
+def bg(tasks):
+    say({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks, "session_id": "sess-init"})
+
+def probe(text):
+    # Time for the relay to read what came before.
+    time.sleep(0.4)
+    say({"type": "probe", "text": text, "held": held(), "pid": os.getpid()})
+
+def own(text):
+    say({"type": "system", "subtype": "init", "session_id": "sess-init"})
+    say({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": text}]}})
+
 def result(text):
     say({"type": "result", "subtype": "success", "result": text, "session_id": "sess-init"})
     if os.environ.get("FAKE_IDLE"):
@@ -105,6 +120,50 @@ while True:
     elif msg.get("type") == "user":
         word = msg["message"]["content"]
         say({"type": "probe", "text": word, "held": held(), "pid": os.getpid()})
+        if word == "bg":
+            # A subagent in the background runs past the turn's result, says things, and ends; claude
+            # takes up its end in a turn of its own.
+            bg([{"task_id": "t1", "task_type": "local_agent", "description": "sub"}])
+            say({"type": "system", "subtype": "task_started", "task_id": "t1", "is_backgrounded": True})
+            result("bg")
+            probe("bg running")
+            say({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"content": [{"type": "text", "text": "sub at work"}]}})
+            say({"type": "system", "subtype": "task_progress", "task_id": "t1"})
+            probe("sub said")
+            say({"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed"})
+            bg([])
+            probe("bg ended")
+            own("taking it up")
+            probe("own turn")
+            result("own")
+            probe("own ended")
+            continue
+        if word == "queue":
+            # A user message comes while claude is at a turn of its own: that turn's result doesn't answer it.
+            bg([{"task_id": "t3", "task_type": "local_bash"}])
+            result("queue")
+            bg([])
+            own("taking it up")
+            probe("own turn 2")
+            raw = sys.stdin.buffer.readline()
+            with open(os.environ["FAKE_IN"], "ab") as f:
+                f.write(raw)
+            nxt = json.loads(raw)["message"]["content"]
+            result("own 2")
+            probe("waiting " + nxt)
+            result(nxt)
+            probe("all answered")
+            continue
+        if word == "ambient":
+            bg([{"task_id": "w1", "task_type": "monitor", "ambient": True}])
+            result("ambient")
+            probe("watching")
+            continue
+        if word == "left":
+            bg([{"task_id": "t2", "task_type": "local_bash", "description": "server"}])
+            result("left")
+            probe("left running")
+            continue
         if word == "late":
             result("hold")
             time.sleep(0.3)
@@ -435,6 +494,42 @@ for (const [index, { py, version }] of PYTHONS.entries()) {
       expect(h.lines().map((l) => [l.type, l.subtype ?? null])).toEqual([["system", "init"], ["system", "partial"], ["assistant", null], ["result", "success"]]);
       expect(h.results()).toEqual([EN_STOPPING]);
       await h.end(first);
+    }, SPAWNS);
+
+    test("keeps the lease while claude's background tasks run past its result, and for the turns it begins itself", async () => {
+      const run = runDir();
+      const h = host(py, { VM_ON_DEMAND_RUN_DIR: run });
+      const first = h.open(["run", "b1", "--session", "s-b", "--grace", "30", "--", "python3", FAKE]);
+      h.client.write(text(user("bg")));
+      await until(() => h.probes().length === 6);
+      // Held after the result while the subagent runs, its own output and notices aside; free once it
+      // ends; held again for the turn claude begins to take its end up, and free at that turn's result.
+      expect(h.probes()).toEqual([["bg", 1], ["bg running", 1], ["sub said", 1], ["bg ended", 0], ["own turn", 1], ["own ended", 0]]);
+      const notes = () => leases(run).names.map((n) => JSON.parse(readFileSync(join(run, "leases", n), "utf8")).note).sort();
+      expect(leases(run)).toMatchObject({ held: 0, free: 2 });
+      expect(notes()).toEqual(["cc-remote turn", "cc-remote turn by claude"]);
+
+      // A user message during claude's own turn waits for a result of its own.
+      h.client.write(text(user("queue")));
+      await until(() => h.probes().length === 8);
+      h.client.write(text(user("two")));
+      await until(() => h.probes().length === 10);
+      expect(h.probes().slice(6)).toEqual([["queue", 1], ["own turn 2", 1], ["waiting two", 1], ["all answered", 0]]);
+      expect(h.results().slice(-3)).toEqual(["queue", "own 2", "two"]);
+
+      // Ambient tasks, such as watchers, are not work.
+      h.client.write(text(user("ambient")));
+      await until(() => h.probes().length === 12);
+      expect(h.probes().slice(10)).toEqual([["ambient", 1], ["watching", 0]]);
+
+      // A task still running when claude exits ends with it, and so does the lease.
+      h.client.write(text(user("left")));
+      await until(() => h.probes().length === 14);
+      expect(h.probes().slice(12)).toEqual([["left", 1], ["left running", 1]]);
+      expect(leases(run).held).toBe(1);
+      expect(notes()).toContain("cc-remote turn");
+      await h.end(first);
+      expect(leases(run).held).toBe(0);
     }, SPAWNS);
 
     test("lets the lease go when claude folded a message into its turn, and not while claude is still at it", async () => {

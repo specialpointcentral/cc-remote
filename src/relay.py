@@ -33,11 +33,14 @@
 #
 # On a host that vm-on-demand stops when idle ($VM_ON_DEMAND_RUN_DIR, by default /run/vm-on-demand,
 # has a leases/ folder; elsewhere none of this happens), the daemon holds an activity lease while
-# claude has a turn, as vm-on-demand's activity-lease spec says: it takes one before it passes
-# claude a user message, and lets it go once claude's results have answered them, or claude exits.
-# A dropped connection keeps it, since the daemon and claude go on. While the host is shutting
-# down, or when the lease can't be had, claude doesn't get the message: the daemon ends the turn
-# in claude's output instead, with a note in --lang.
+# claude works, as vm-on-demand's activity-lease spec says: it takes one before it passes claude a
+# user message, and keeps it until claude's results have answered them, until claude ends a turn
+# it began itself (as when a background task ends), and while claude has background tasks that
+# are work (subagents and shells running past the result of the turn that started them), or until
+# claude exits. A dropped connection keeps it, since the daemon and claude go on. While the host is
+# shutting down, or when the lease can't be had, claude doesn't get a user message: the daemon ends
+# the turn in claude's output instead, with a note in --lang. Work claude starts itself goes on
+# without a lease then: it isn't the daemon's to refuse.
 #
 # Kept stable across versions, since a newer cc-remote may reap the daemon of an older one: the
 # run folder's layout (`s`, `pid`, `session`, `host`) and the daemon stopping everything on SIGTERM.
@@ -98,6 +101,10 @@ LEASE_WAIT = 10.0
 # A result that leaves user messages unanswered, then silence this long: claude folded them into
 # the turn it ended, and no more results are coming. CC_REMOTE_RELAY_FOLD_SECONDS is for tests.
 FOLD_WAIT = 60.0
+# claude's notices that don't show it at a turn: the one it writes when idle, and those about its
+# background tasks, which come whenever a task starts, reports or ends.
+IDLE_NOTICES = ("session_state_changed", "background_tasks_changed", "task_started", "task_progress", "task_updated", "task_notification")
+
 # What the daemon says in claude's place when the host won't take a lease: while it shuts down,
 # and when the lease fails (%s, why).
 REFUSED = {
@@ -385,6 +392,8 @@ class Daemon(object):
         self.managed = os.path.isdir(os.path.join(self.run_dir, "leases"))
         self.lease = None
         self.turns = 0  # user messages passed to claude under the lease and not yet answered by a result
+        self.own_turn = False  # claude is at a turn it began itself, with no user message waiting
+        self.background = set()  # claude's background tasks that are work, by task_id, as it last listed them
         self.fold_at = None
         try:
             self.fold_wait = float(os.environ.get("CC_REMOTE_RELAY_FOLD_SECONDS", FOLD_WAIT))
@@ -510,9 +519,8 @@ class Daemon(object):
         message = parse(line) if b'"user"' in line else None
         if message is not None and message.get("type") == "user":
             if self.lease is None:
-                ident = "session:" + self.session if self.session else "run:" + os.path.basename(self.folder)
                 try:
-                    self.lease = acquire_lease(self.run_dir, ident, "cc-remote turn")
+                    self.lease = acquire_lease(self.run_dir, self.lease_id(), "cc-remote turn")
                 except Refused as e:
                     stopping, failed = REFUSED.get(self.lang, REFUSED["en"])
                     self.refused.append((message, stopping if e.reason is None else failed % e.reason))
@@ -522,6 +530,25 @@ class Daemon(object):
                 self.turns += 1
                 self.fold_at = None
         self.in_pending += line
+
+    def lease_id(self):
+        return "session:" + self.session if self.session else "run:" + os.path.basename(self.folder)
+
+    def keep(self, note):
+        """
+        A lease for work claude does without a user message waiting, unless one is held. While the
+        host shuts down, or the lease fails, the work goes on without one: it isn't ours to refuse.
+        """
+        if self.lease is None:
+            try:
+                self.lease = acquire_lease(self.run_dir, self.lease_id(), note)
+            except Refused:
+                pass
+
+    def settle(self):
+        """Lets the lease go once nothing claude does needs it."""
+        if self.turns == 0 and not self.own_turn and not self.background:
+            self.release()
 
     def release(self):
         """Lets the lease go: the idle shutdown sees it free, and removes it itself."""
@@ -586,20 +613,43 @@ class Daemon(object):
             self.end_output()
 
     def saw_output(self, message, now):
-        """A line of claude's output: results answer user messages, other output shows a turn going on."""
+        """
+        A line of claude's output: results end turns, its list of background tasks says what runs
+        past them, and its own output shows a turn going on, one it began itself when no user
+        message waits (claude takes up a background task's end so).
+        """
         kind = message.get("type") if message is not None else None
+        subtype = message.get("subtype") if kind == "system" else None
         if message is not None and isinstance(message.get("session_id"), str) and message["session_id"]:
             self.seen_session = message["session_id"]
         if kind == "result":
-            self.turns = max(0, self.turns - 1)
-            if self.turns == 0:
-                self.release()
+            # A turn claude began itself ends before the user messages that came during it.
+            if self.own_turn:
+                self.own_turn = False
             else:
+                self.turns = max(0, self.turns - 1)
+            if self.turns > 0:
                 self.fold_at = now + self.fold_wait
-        elif kind != "keep_alive" and not (kind == "system" and message.get("subtype") == "session_state_changed"):
-            # claude is still at a turn, so nothing was folded. The notices it writes when idle,
-            # such as the state change after each result, don't say so.
+            self.settle()
+        elif subtype == "background_tasks_changed":
+            # All of them each time, so a missed one can't leave a task behind. Ambient ones, such as
+            # watchers, are not work.
+            tasks = message.get("tasks")
+            if isinstance(tasks, list):
+                self.background = set(
+                    t.get("task_id") if isinstance(t.get("task_id"), str) else "#%d" % i
+                    for i, t in enumerate(tasks) if isinstance(t, dict) and not t.get("ambient"))
+                if self.background:
+                    self.keep("cc-remote background tasks")
+                else:
+                    self.settle()
+        elif kind != "keep_alive" and subtype not in IDLE_NOTICES and (message is None or message.get("parent_tool_use_id") is None):
+            # claude is still at a turn, so nothing was folded. Its idle and background notices, and
+            # its subagents' output, don't say so.
             self.fold_at = None
+            if kind in ("assistant", "stream_event") and self.turns == 0 and not self.own_turn:
+                self.own_turn = True
+                self.keep("cc-remote turn by claude")
 
     def end_output(self):
         if self.out_fd is not None:
@@ -661,8 +711,10 @@ class Daemon(object):
         if self.exited_at is None and self.proc.poll() is not None:
             self.exited_at = now
             self.close_input()
-            # Its turns end with it.
+            # Its turns and its background tasks end with it.
             self.turns = 0
+            self.own_turn = False
+            self.background = set()
             self.refused = []
             self.release()
         if self.exited_at is not None and now - self.exited_at > 2.0:
@@ -946,7 +998,8 @@ class Daemon(object):
             self.reap(now)
             if self.fold_at is not None and now >= self.fold_at:
                 self.turns = 0
-                self.release()
+                self.fold_at = None
+                self.settle()
             if self.stopping:
                 self.terminate(now)
             if self.terminating and self.kill_at is not None and now >= self.kill_at:

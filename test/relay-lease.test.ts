@@ -77,6 +77,21 @@ def held():
             os.close(fd)
     return n
 
+def notes():
+    # The notes of the leases held, as the idle service's status shows them.
+    found = []
+    for name in (os.listdir(leases) if os.path.isdir(leases) else []):
+        if name.startswith(".") or not name.endswith(".lease"):
+            continue
+        fd = os.open(os.path.join(leases, name), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            found.append(json.loads(os.read(fd, 4096).decode())["note"])
+        finally:
+            os.close(fd)
+    return sorted(found)
+
 def say(obj, end="\n"):
     line = (obj if isinstance(obj, str) else json.dumps(obj)) + end
     with open(os.environ["FAKE_OUT"], "a") as f:
@@ -90,7 +105,7 @@ def bg(tasks):
 def probe(text):
     # Time for the relay to read what came before.
     time.sleep(0.4)
-    say({"type": "probe", "text": text, "held": held(), "pid": os.getpid()})
+    say({"type": "probe", "text": text, "held": held(), "notes": notes(), "pid": os.getpid()})
 
 def own(text):
     say({"type": "system", "subtype": "init", "session_id": "sess-init"})
@@ -160,7 +175,7 @@ while True:
             probe("watching")
             continue
         if word == "left":
-            bg([{"task_id": "t2", "task_type": "local_bash", "description": "server"}])
+            bg([{"task_id": "t2", "task_type": "local_bash", "description": "a server\nthat " + "runs and runs " * 6}])
             result("left")
             probe("left running")
             continue
@@ -505,9 +520,18 @@ for (const [index, { py, version }] of PYTHONS.entries()) {
       // Held after the result while the subagent runs, its own output and notices aside; free once it
       // ends; held again for the turn claude begins to take its end up, and free at that turn's result.
       expect(h.probes()).toEqual([["bg", 1], ["bg running", 1], ["sub said", 1], ["bg ended", 0], ["own turn", 1], ["own ended", 0]]);
+      // The note says what holds the lease now, for vm-on-demand status: rewritten in place, whole JSON.
+      const said = () => h.lines().filter((l) => l.type === "probe" && l.notes).map((l) => [l.text, l.notes]);
+      expect(said()).toEqual([
+        ["bg running", ["cc-remote background: sub"]],
+        ["sub said", ["cc-remote background: sub"]],
+        ["bg ended", []],
+        ["own turn", ["cc-remote turn by claude"]],
+        ["own ended", []],
+      ]);
       const notes = () => leases(run).names.map((n) => JSON.parse(readFileSync(join(run, "leases", n), "utf8")).note).sort();
       expect(leases(run)).toMatchObject({ held: 0, free: 2 });
-      expect(notes()).toEqual(["cc-remote turn", "cc-remote turn by claude"]);
+      expect(notes()).toEqual(["cc-remote background: sub", "cc-remote turn by claude"]);
 
       // A user message during claude's own turn waits for a result of its own.
       h.client.write(text(user("queue")));
@@ -515,6 +539,8 @@ for (const [index, { py, version }] of PYTHONS.entries()) {
       h.client.write(text(user("two")));
       await until(() => h.probes().length === 10);
       expect(h.probes().slice(6)).toEqual([["queue", 1], ["own turn 2", 1], ["waiting two", 1], ["all answered", 0]]);
+      // A user's turn comes first in the note, and a task without a description goes by its type.
+      expect(said().slice(5)).toEqual([["own turn 2", ["cc-remote turn by claude"]], ["waiting two", ["cc-remote turn"]], ["all answered", []]]);
       expect(h.results().slice(-3)).toEqual(["queue", "own 2", "two"]);
 
       // Ambient tasks, such as watchers, are not work.
@@ -527,7 +553,9 @@ for (const [index, { py, version }] of PYTHONS.entries()) {
       await until(() => h.probes().length === 14);
       expect(h.probes().slice(12)).toEqual([["left", 1], ["left running", 1]]);
       expect(leases(run).held).toBe(1);
-      expect(notes()).toContain("cc-remote turn");
+      // A long description on one line, cut short.
+      const long = `a server that ${"runs and runs ".repeat(6)}`.trim();
+      expect(said().at(-1)).toEqual(["left running", [`cc-remote background: ${long.slice(0, 59)}\u2026`]]);
       await h.end(first);
       expect(leases(run).held).toBe(0);
     }, SPAWNS);

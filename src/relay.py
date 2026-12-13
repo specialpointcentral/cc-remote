@@ -98,6 +98,8 @@ SCRIPT = os.path.abspath(__file__)
 
 # How long a lease may wait for host.lock, which the idle shutdown holds only while it decides.
 LEASE_WAIT = 10.0
+# The longest note a lease may give, as the activity-lease spec has it.
+NOTE_MAX = 200
 # A result that leaves user messages unanswered, then silence this long: claude folded them into
 # the turn it ended, and no more results are coming. CC_REMOTE_RELAY_FOLD_SECONDS is for tests.
 FOLD_WAIT = 60.0
@@ -203,6 +205,15 @@ def split_lines(held, data):
     return lines
 
 
+def task_name(task):
+    """A background task as a lease's note names it: its description on one line, short, else its type."""
+    name = task.get("description")
+    if not isinstance(name, str) or not name.strip():
+        name = task.get("task_type") if isinstance(task.get("task_type"), str) else "task"
+    name = " ".join(name.split())
+    return name if len(name) <= 60 else name[:59] + "\u2026"
+
+
 def parse(line):
     """A line of stream-json as an object, or None."""
     try:
@@ -232,8 +243,9 @@ class Refused(Exception):
 def acquire_lease(run_dir, ident, note):
     """
     A new lease, as vm-on-demand's activity-lease spec has it: the fd that holds the flock on it,
-    or None on a host without leases/. Raises Refused. The fd is not inheritable (os.open's
-    default), so no child keeps the host up after the daemon lets go.
+    its metadata and how many bytes of the file that took, or None on a host without leases/.
+    Raises Refused. The fd is not inheritable (os.open's default), so no child keeps the host up
+    after the daemon lets go.
     """
     leases = os.path.join(run_dir, "leases")
     if not os.path.isdir(leases):
@@ -272,7 +284,8 @@ def acquire_lease(run_dir, ident, note):
             except KeyError:
                 user = ""
             meta = {"v": 1, "kind": "relay", "id": ident, "pid": os.getpid(), "uid": os.getuid(), "user": user, "started_at": time.time(), "note": note}
-            write_all(fd, (json.dumps(meta) + "\n").encode())
+            data = (json.dumps(meta) + "\n").encode()
+            write_all(fd, data)
             os.rename(temp, os.path.join(leases, base + ".lease"))
         except OSError as e:
             os.close(fd)
@@ -281,9 +294,24 @@ def acquire_lease(run_dir, ident, note):
             except OSError:
                 pass
             raise Refused("cannot write a lease: %s" % e.strerror)
-        return fd
+        return fd, meta, len(data)
     finally:
         os.close(lock)
+
+
+def rewrite_lease(fd, meta, size):
+    """
+    A held lease's metadata again, for the idle service's status, in place: the lock is on this
+    file, so it is never replaced. Padded with spaces (JSON allows them) to what the file held, so
+    that a reader never finds the old metadata's tail after the new. Returns the file's size.
+    """
+    data = (json.dumps(meta) + "\n").encode()
+    data += b" " * max(0, size - len(data))
+    view = memoryview(data)
+    offset = 0
+    while offset < len(data):
+        offset += os.pwrite(fd, view[offset:], offset)
+    return len(data)
 
 
 def bridge(sock):
@@ -390,10 +418,12 @@ class Daemon(object):
         # The activity lease (see the top), on a host with leases/: `managed` once it was seen.
         self.run_dir = os.environ.get("VM_ON_DEMAND_RUN_DIR") or "/run/vm-on-demand"
         self.managed = os.path.isdir(os.path.join(self.run_dir, "leases"))
-        self.lease = None
+        self.lease = None  # the fd that holds it
+        self.lease_meta = None
+        self.lease_size = 0
         self.turns = 0  # user messages passed to claude under the lease and not yet answered by a result
         self.own_turn = False  # claude is at a turn it began itself, with no user message waiting
-        self.background = set()  # claude's background tasks that are work, by task_id, as it last listed them
+        self.background = {}  # claude's background tasks that are work, as it last listed them: task_id to description
         self.fold_at = None
         try:
             self.fold_wait = float(os.environ.get("CC_REMOTE_RELAY_FOLD_SECONDS", FOLD_WAIT))
@@ -520,7 +550,7 @@ class Daemon(object):
         if message is not None and message.get("type") == "user":
             if self.lease is None:
                 try:
-                    self.lease = acquire_lease(self.run_dir, self.lease_id(), "cc-remote turn")
+                    self.take("cc-remote turn")
                 except Refused as e:
                     stopping, failed = REFUSED.get(self.lang, REFUSED["en"])
                     self.refused.append((message, stopping if e.reason is None else failed % e.reason))
@@ -529,10 +559,44 @@ class Daemon(object):
             if self.lease is not None:
                 self.turns += 1
                 self.fold_at = None
+                self.describe()
         self.in_pending += line
 
     def lease_id(self):
         return "session:" + self.session if self.session else "run:" + os.path.basename(self.folder)
+
+    def take(self, note):
+        """Takes a lease saying `note`, on a host with leases/. Raises Refused."""
+        got = acquire_lease(self.run_dir, self.lease_id(), note)
+        if got is not None:
+            self.lease, self.lease_meta, self.lease_size = got
+
+    def describe(self):
+        """
+        Has the held lease's note say what it is held for now: a user's turn or one claude began,
+        and the background tasks by their descriptions. Only for showing: a failed write changes nothing.
+        """
+        if self.lease is None:
+            return
+        parts = []
+        if self.turns:
+            parts.append("turn")
+        elif self.own_turn:
+            parts.append("turn by claude")
+        if self.background:
+            parts.append("background: " + ", ".join(self.background.values()))
+        if not parts:
+            return
+        note = "cc-remote " + "; ".join(parts)
+        if len(note) > NOTE_MAX:
+            note = note[:NOTE_MAX - 1] + "\u2026"
+        if note == self.lease_meta.get("note"):
+            return
+        self.lease_meta["note"] = note
+        try:
+            self.lease_size = rewrite_lease(self.lease, self.lease_meta, self.lease_size)
+        except OSError:
+            pass
 
     def keep(self, note):
         """
@@ -541,7 +605,7 @@ class Daemon(object):
         """
         if self.lease is None:
             try:
-                self.lease = acquire_lease(self.run_dir, self.lease_id(), note)
+                self.take(note)
             except Refused:
                 pass
 
@@ -559,6 +623,8 @@ class Daemon(object):
             except OSError:
                 pass
             self.lease = None
+            self.lease_meta = None
+            self.lease_size = 0
 
     def end_refused(self):
         """Ends the turns claude didn't get, in its output where a line of its own ends."""
@@ -631,18 +697,23 @@ class Daemon(object):
             if self.turns > 0:
                 self.fold_at = now + self.fold_wait
             self.settle()
+            self.describe()
         elif subtype == "background_tasks_changed":
             # All of them each time, so a missed one can't leave a task behind. Ambient ones, such as
             # watchers, are not work.
             tasks = message.get("tasks")
             if isinstance(tasks, list):
-                self.background = set(
-                    t.get("task_id") if isinstance(t.get("task_id"), str) else "#%d" % i
-                    for i, t in enumerate(tasks) if isinstance(t, dict) and not t.get("ambient"))
+                self.background = {}
+                for i, t in enumerate(tasks):
+                    if isinstance(t, dict) and not t.get("ambient"):
+                        key = t.get("task_id") if isinstance(t.get("task_id"), str) else "#%d" % i
+                        self.background[key] = task_name(t)
                 if self.background:
                     self.keep("cc-remote background tasks")
+                    self.describe()
                 else:
                     self.settle()
+                    self.describe()
         elif kind != "keep_alive" and subtype not in IDLE_NOTICES and (message is None or message.get("parent_tool_use_id") is None):
             # claude is still at a turn, so nothing was folded. Its idle and background notices, and
             # its subagents' output, don't say so.
@@ -650,6 +721,7 @@ class Daemon(object):
             if kind in ("assistant", "stream_event") and self.turns == 0 and not self.own_turn:
                 self.own_turn = True
                 self.keep("cc-remote turn by claude")
+                self.describe()
 
     def end_output(self):
         if self.out_fd is not None:
@@ -714,7 +786,7 @@ class Daemon(object):
             # Its turns and its background tasks end with it.
             self.turns = 0
             self.own_turn = False
-            self.background = set()
+            self.background = {}
             self.refused = []
             self.release()
         if self.exited_at is not None and now - self.exited_at > 2.0:

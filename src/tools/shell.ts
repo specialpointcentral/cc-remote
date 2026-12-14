@@ -18,6 +18,14 @@ let calls = 0;
  */
 export const groups = new Set<number>();
 
+/** Told each time a group leaves `groups`, for what waits for none to be left (switch.ts). */
+export const groupEnded = new Set<() => void>();
+
+const ended = (pid: number) => {
+  groups.delete(pid);
+  for (const told of groupEnded) told();
+};
+
 /** How long a group gets between SIGTERM and SIGKILL. Settable for tests. */
 export const stopping = { graceMs: 5_000 };
 
@@ -144,7 +152,7 @@ async function runOnce(shell: Shell, ws: Workspace, command: string, timeoutMs: 
   const code = await proc.exited;
   clearTimeout(timer);
   abort?.removeEventListener("abort", onAbort);
-  groups.delete(proc.pid);
+  ended(proc.pid);
   const retry = launch.done?.() === true && !timedOut && !abort?.aborted;
   // A backgrounded child (`cmd &`) can hold the pipe open after the shell exits. Don't wait for it.
   await Promise.race([reading, Bun.sleep(200)]);
@@ -185,7 +193,7 @@ async function background(shell: Shell, ws: Workspace, command: string) {
   proc.unref();
   groups.add(proc.pid);
   proc.exited.then(() => {
-    groups.delete(proc.pid);
+    ended(proc.pid);
     launch.done?.();
   });
   return ok(

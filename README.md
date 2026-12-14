@@ -202,6 +202,12 @@ used.
 An update never interrupts what's running. The new version goes into a folder of its own beside
 the current one, and `~/.local/bin/cc-remote` is switched to it with an atomic rename: sessions and
 Orca chats that are running keep the version they started with, and new ones get the new version.
+An Orca chat moves over by itself once it has been idle for 30 seconds: no message waiting for its
+answer, no background task, no prompt scheduled with CronCreate or a `/loop` wakeup (those live only
+in claude's memory), no command running on this machine. It ends its claude as closing the chat
+would, and Orca's next message starts the new version on the same session; a message sent in the
+second or two that takes gets an answer asking to send it again. `CC_REMOTE_NO_UPDATE_SWITCH=1`
+keeps chats on their version until they end.
 Orca's Claude Command names `~/.local/bin/cc-remote`, so it never needs changing. Before switching,
 the update runs the new binary (a release is first checked against `SHA256SUMS`) and, when a
 server is configured, runs its `doctor` there, so a server whose claude is too old for the new

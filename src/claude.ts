@@ -1,3 +1,4 @@
+import type { PassThrough } from "node:stream";
 import { hostLaunch, hostPluginList } from "./args";
 import { runClaude } from "./auth-cache";
 import { bridgeAll } from "./bridge";
@@ -7,13 +8,19 @@ import { sessionHooks } from "./hooks";
 import type { HostProcess } from "./host-process";
 import type { LazyHost } from "./lazy";
 import { type Initialize, initializeApplied, readInitialize } from "./initialize";
+import { layout } from "./install/layout";
 import { localMcpServers } from "./mcp";
 import { environment } from "./prompt";
 import { proxy } from "./proxy";
 import { redaction } from "./redact";
+import { detectLang } from "./setup/ui/i18n";
 import { argument, asChild, hostDir, hostSession, hostVersion, launch, runRemote, tellTools } from "./ssh";
+import { installedVersion, managedSelf, VersionSwitch, watchInstall } from "./switch";
 import { localTools } from "./tools";
+import { groupEnded, groups } from "./tools/shell";
 import { workspace } from "./tools/util";
+import { turnShape } from "./turn";
+import { VERSION_ID } from "./update/local";
 import { refreshUpdateStatus } from "./update/notice";
 
 /**
@@ -129,11 +136,33 @@ export async function claudeCompat(host: string, argv: string[]): Promise<void> 
   // What claude never saw of the initialize request to answer for: plugins left out, servers bridged here.
   const applied = { ...(listed?.leftOut ? { plugins_applied: false } : {}), ...(init?.mcpServers ? { mcp_servers_applied: true } : {}) };
   const patch = init?.id && Object.keys(applied).length ? initializeApplied(init.id, applied) : undefined;
+  // Once a newer cc-remote is installed, the chat ends while idle, and the app's next message starts that one (switch.ts).
+  const installs = layout();
+  const versions = new VersionSwitch({
+    self: process.env.CC_REMOTE_NO_UPDATE_SWITCH === "1" ? undefined : managedSelf(installs, VERSION_ID),
+    installed: () => installedVersion(installs),
+    commands: () => groups.size,
+    end: () => child.stdin.end(),
+    kill: () => child.kill("SIGTERM"),
+    toApp: (line) => { if (!toApp.writableEnded) toApp.write(`${line}\n`); },
+    shape: () => turnShape(plan.args, claudeEnv, session.sessionId),
+    zh: detectLang(process.env) === "zh",
+    // For tests.
+    settleMs: Number(process.env.CC_REMOTE_SWITCH_SECONDS) * 1000 || undefined,
+    log: (line) => console.error(line),
+    watch: watchInstall(installs),
+  });
+  groupEnded.add(() => versions.nudge());
   const sdk = proxy(asChild(child), session, (toClaude) => {
     const layer = sdkHost(servers, prompt, toClaude);
-    if (!patch) return layer;
-    return { inbound: layer.inbound, outbound: (line) => { const out = layer.outbound(line); return out === null ? null : patch(out); } };
+    const outbound = patch ? (line: string) => { const out = layer.outbound(line); return out === null ? null : patch(out); } : layer.outbound;
+    return {
+      inbound: (line) => { const out = versions.inbound(line); return out === null ? null : layer.inbound(out); },
+      outbound: (line) => { const out = outbound(line); return out === null ? null : versions.outbound(out); },
+    };
   });
+  const toApp = sdk.stdout as PassThrough;
+  versions.start();
   (init?.input ?? process.stdin).pipe(sdk.stdin);
   sdk.stdout.pipe(process.stdout);
   exitWith(child, sdk.stdout);

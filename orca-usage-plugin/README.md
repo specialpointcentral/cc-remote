@@ -3,8 +3,13 @@
 An Orca status-bar item for the central server configured by cc-remote. It reads private local
 usage snapshots written by cc-remote and labels them as remote. On macOS, click the status-bar item
 to open a compact popover with a progress bar for each limit the remote account's plan has (as the
-server lists them: a five-hour session, weekly limits, a model's weekly limit, or others), reset countdowns and the latest completed session's token breakdown. The popover is compiled
-locally with Swift on first use and cached privately. The popover currently supports macOS.
+server lists them: a five-hour session, weekly limits, a model's weekly limit, or others), reset countdowns and the latest completed session's token breakdown. The popover currently supports
+macOS. When the plugin starts, it compiles the popover with Swift if this version hasn't been yet
+(cached privately; up to five minutes allowed), then starts it hidden. The popover stays (about 15 MB)
+and is kept up to date with what the plugin shows, so a click only shows it, filled in: starting it
+for each click took one to two seconds on a busy machine. With no values yet, it shows placeholder
+bars while the refresh runs. What cc-remote saves shows as soon as it is saved: the plugin watches
+its cache folder.
 Clicking the status-bar item runs
 `cc-remote usage` to refresh quota (at most once a minute), and the plugin refreshes on its own once
 what it shows is 20 minutes old (30 minutes after a failure); quota data older than 30 minutes or

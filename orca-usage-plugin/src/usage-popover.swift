@@ -48,6 +48,13 @@ struct UsageState: Decodable {
     let hostClaude: HostClaudeInfo?
 }
 
+/// What the worker sends, a line each: the state to show, kept up to date while the panel is hidden,
+/// or "toggle" for a click on the status-bar item.
+struct Message: Decodable {
+    let type: String
+    let state: UsageState?
+}
+
 func rgb(_ hex: UInt32) -> NSColor {
     NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
 }
@@ -86,6 +93,36 @@ final class Meter: NSView {
         let width = max(bounds.height, bounds.width * used / 100)
         paceColour(level).setFill()
         NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: width, height: bounds.height), xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+
+/// A bar where a value goes while there is none yet, pulsing as Orca's own loading skeletons do
+/// (Tailwind's animate-pulse: down to half and back every two seconds).
+final class Placeholder: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override var wantsUpdateLayer: Bool { true }
+    // Runs under the view's light or dark appearance, which the colour resolves for.
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.1).cgColor
+        layer?.cornerRadius = min(4, bounds.height / 2)
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, let layer, layer.animation(forKey: "pulse") == nil else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1
+        pulse.toValue = 0.5
+        pulse.duration = 1
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.6, 1)
+        // In step with the clock: every bar pulses together, and a render's new bars carry on the same pulse.
+        pulse.timeOffset = CACurrentMediaTime().truncatingRemainder(dividingBy: 2)
+        layer.add(pulse, forKey: "pulse")
     }
 }
 
@@ -238,18 +275,25 @@ final class UsagePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// The panel, started hidden when the plugin starts and kept between clicks, which only show or
+/// hide it: starting AppKit for each click took one to two seconds on a busy machine. It is laid out
+/// as each state comes, so a click shows it filled in at once. Quits when the worker's pipe closes.
 final class Popover: NSObject, NSWindowDelegate {
     let width: CGFloat = 330
     let panel: UsagePanel
-    let anchor: NSPoint
-    let screen: NSScreen
+    /// Where the status-bar item was clicked, and that point's screen: where the panel opens.
+    var anchor = NSEvent.mouseLocation
+    /// The screen it is laid out for: at first the one the pointer is on, where the first click most likely is.
+    var screen: NSScreen? = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+    var state = UsageState(rows: [], tokens: nil, querying: true, queryFailed: false, host: nil, update: nil, hostClaude: nil)
+    var height: CGFloat = 100
     var outsideMonitor: Any?
+    /// Where and when a click outside closed it. A click on the status-bar item does that too, before
+    /// its toggle comes: that toggle mustn't open it again.
+    var closedBy: (point: NSPoint, at: Date)?
     var bytes = Data()
 
     override init() {
-        let anchorPoint = NSEvent.mouseLocation
-        anchor = anchorPoint
-        screen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) }) ?? NSScreen.main ?? NSScreen.screens[0]
         panel = UsagePanel(contentRect: NSRect(x: 0, y: 0, width: 330, height: 250), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.delegate = self
@@ -259,13 +303,7 @@ final class Popover: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        render(UsageState(rows: [], tokens: nil, querying: true, queryFailed: false, host: nil, update: nil, hostClaude: nil))
-        panel.orderFrontRegardless()
-        outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self = self else { return }
-            // Gone at once, before the process has finished quitting.
-            if !self.panel.frame.contains(NSEvent.mouseLocation) { DispatchQueue.main.async { self.panel.orderOut(nil); NSApp.terminate(nil) } }
-        }
+        render()
         FileHandle.standardInput.readabilityHandler = { [weak self] file in
             let next = file.availableData
             guard !next.isEmpty else { DispatchQueue.main.async { NSApp.terminate(nil) }; return }
@@ -279,8 +317,56 @@ final class Popover: NSObject, NSWindowDelegate {
         while let newline = bytes.firstIndex(of: 10) {
             let line = bytes.prefix(upTo: newline)
             bytes.removeSubrange(...newline)
-            if let value = try? JSONDecoder().decode(UsageState.self, from: Data(line)) { render(value) }
+            guard let message = try? JSONDecoder().decode(Message.self, from: Data(line)) else { continue }
+            if message.type == "toggle" { toggle() }
+            else if message.type == "state", let state = message.state { self.state = state; render() }
         }
+    }
+
+    func toggle() {
+        if panel.isVisible { close(); return }
+        let point = NSEvent.mouseLocation
+        // The click on the item that has just closed it: its toggle comes from the same place.
+        if let closed = closedBy, Date().timeIntervalSince(closed.at) < 2, hypot(point.x - closed.point.x, point.y - closed.point.y) < 24 {
+            closedBy = nil
+            return
+        }
+        open(at: point)
+    }
+
+    func open(at point: NSPoint) {
+        anchor = point
+        let target = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main ?? NSScreen.screens[0]
+        // Laid out already for the screen it was last on; another one may have another scale.
+        if target !== screen { screen = target; render() } else { place() }
+        panel.orderFrontRegardless()
+        outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self else { return }
+            let point = NSEvent.mouseLocation
+            if !self.panel.frame.contains(point) { self.close(clickedAt: point) }
+        }
+        tell("shown")
+    }
+
+    func close(clickedAt point: NSPoint? = nil) {
+        panel.orderOut(nil)
+        if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
+        outsideMonitor = nil
+        closedBy = point.map { (point: $0, at: Date()) }
+        tell("hidden")
+    }
+
+    /// Tells the worker it was shown, which refreshes the usage then, or hidden.
+    func tell(_ event: String) {
+        FileHandle.standardOutput.write(Data("{\"event\":\"\(event)\"}\n".utf8))
+    }
+
+    /// Beside the click, above it when there is room, kept on its screen.
+    func place() {
+        let visible = (screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame.insetBy(dx: 8, dy: 8)
+        let x = min(max(anchor.x - width / 2, visible.minX), max(visible.minX, visible.maxX - width))
+        let y = anchor.y + height + 12 <= visible.maxY ? max(visible.minY, anchor.y + 12) : max(visible.minY, anchor.y - height - 12)
+        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
     }
 
     func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, colour: NSColor = .labelColor) -> NSTextField {
@@ -292,15 +378,17 @@ final class Popover: NSObject, NSWindowDelegate {
     }
 
 
-    func render(_ state: UsageState) {
+    /// How many rows the skeleton has: as many as most plans list.
+    let skeletonRows = 3
+
+    func render() {
         let rows = Array(state.rows.prefix(12))
+        // No values yet and a refresh on the way: bars where they will go.
+        let skeleton = rows.isEmpty && state.querying
         let banner: CGFloat = (state.update == nil ? 0 : 52) + (state.hostClaude == nil ? 0 : 52)
-        let bodyHeight = CGFloat(max(42, rows.count * 56 + (state.tokens == nil ? 0 : 42))) + banner
-        let height = min(450, bodyHeight + 58)
-        let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
-        let x = min(max(anchor.x - width / 2, visible.minX), max(visible.minX, visible.maxX - width))
-        let y = anchor.y + height + 12 <= visible.maxY ? max(visible.minY, anchor.y + 12) : max(visible.minY, anchor.y - height - 12)
-        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
+        let bodyHeight = CGFloat(max(42, (skeleton ? skeletonRows : rows.count) * 56 + (state.tokens == nil ? 0 : 42))) + banner
+        height = min(450, bodyHeight + 58)
+        place()
 
         let background = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         background.wantsLayer = true
@@ -385,6 +473,19 @@ final class Popover: NSObject, NSWindowDelegate {
             let detail = label(reset + (row.stale && row.remaining != nil ? " · 数据可能过期" : ""), size: 10, colour: .secondaryLabelColor)
             detail.frame = NSRect(x: 16, y: top - 48, width: width - 32, height: 14)
             body.addSubview(detail)
+        }
+        if skeleton {
+            // Where a row's name, percentage, bar and reset go.
+            for index in 0..<skeletonRows {
+                let top = bodyHeight - banner - CGFloat(index * 56)
+                for frame in [NSRect(x: 16, y: top - 15, width: 96, height: 10), NSRect(x: width - 52, y: top - 15, width: 36, height: 10),
+                              NSRect(x: 16, y: top - 30, width: width - 32, height: 4), NSRect(x: 16, y: top - 45, width: 110, height: 8)] {
+                    body.addSubview(Placeholder(frame: frame))
+                }
+            }
+            body.setAccessibilityElement(true)
+            body.setAccessibilityRole(.group)
+            body.setAccessibilityLabel("正在读取用量")
         }
 
         if let tokens = state.tokens {

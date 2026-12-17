@@ -239,7 +239,9 @@ On Orca 1.4.248 and later, [`orca-usage-plugin/`](orca-usage-plugin/) adds a sep
 item for the remote Claude's headline limit: the row the server picks for a single value, such as
 the five-hour session or, on a plan without one, a weekly limit. On macOS, click it to open a compact
 popover with a bar for each limit the plan has, reset countdowns and the latest session's token
-breakdown. The popover currently supports macOS and requires a local Swift compiler on first launch.
+breakdown. The popover currently supports macOS and requires a local Swift compiler, which compiles
+it once per plugin version when the plugin starts. It then runs hidden (about 15 MB), so a click only
+shows it, filled in; with no values yet it shows placeholder bars until the refresh comes.
 Bars are coloured by pace, as in a Claude status line: plain at or under the even pace for the time
 gone in the window, orange over it, red over it by 60% of the headroom left. A limit whose window
 length or reset isn't known takes the server's own grading (normal, warning, critical) instead.

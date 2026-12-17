@@ -41,6 +41,37 @@ test('worker publishes the configured host data from private local cache files, 
   }
 });
 
+test('worker shows what cc-remote saves as soon as it is saved, not at its next 10-second read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccr-plugin-watch-'));
+  const previousDir = process.env.CC_REMOTE_USAGE_CACHE_DIR;
+  const previousHost = process.env.CC_REMOTE_HOST;
+  process.env.CC_REMOTE_USAGE_CACHE_DIR = dir;
+  process.env.CC_REMOTE_HOST = 'central';
+  const key = createHash('sha256').update('central').digest('hex').slice(0, 24);
+  const write = (used) => {
+    const observedAt = new Date().toISOString();
+    writeFileSync(join(dir, `account-usage-v1-${key}.json`), JSON.stringify({ host: 'central', observedAt, fiveHour: { usedPercent: used, resetsAt: null, observedAt } }), { mode: 0o600 });
+  };
+  write(31);
+  const seen = [];
+  let told;
+  try {
+    activate({ host: { call: async (_method, value) => { seen.push(value.text); told?.(); } } });
+    while (!seen.includes('远程 Claude 31%')) await new Promise((resolve) => { told = resolve; });
+    // Past events from the folder's creation, which macOS may still deliver.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const started = Date.now();
+    write(57);
+    while (!seen.includes('远程 Claude 57%')) await new Promise((resolve) => { told = resolve; });
+    assert.ok(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+  } finally {
+    deactivate();
+    if (previousDir === undefined) delete process.env.CC_REMOTE_USAGE_CACHE_DIR; else process.env.CC_REMOTE_USAGE_CACHE_DIR = previousDir;
+    if (previousHost === undefined) delete process.env.CC_REMOTE_HOST; else process.env.CC_REMOTE_HOST = previousHost;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('marks old quota as stale and waits when there is none', () => {
   const old = new Date(now - 31 * 60_000).toISOString();
   const status = formatStatus(formatPanel({ fiveHour: { usedPercent: 24, resetsAt: now + 60_000, observedAt: old } }, undefined, now));

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -17,6 +17,8 @@ const HOUR = 3600_000;
 const FIVE_HOURS = 5 * HOUR, WEEK = 7 * 24 * HOUR;
 let timer;
 let popover;
+let watcher;
+let soon;
 const run = promisify(execFile);
 
 const validWindow = (w) => w && typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100 && Number.isFinite(Date.parse(w.observedAt));
@@ -249,6 +251,37 @@ export function readCache(dir, host) {
   return { account: read('account'), model: read('model'), session: read('session'), limits: read('limits') };
 }
 
+/** How long the popover's compile may take: once per plugin version, but a minute wasn't enough on a busy machine. */
+const COMPILE_TIMEOUT = 5 * 60_000;
+
+/**
+ * swiftc, in a process group of its own: a timeout or deactivate() stops the compiler processes it
+ * starts too, or one would write its output after the failed compile's clean-up.
+ */
+function compile(args, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('The operation was aborted')); return; }
+    const child = spawn('/usr/bin/swiftc', args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
+    let said = '';
+    child.stderr.on('data', (data) => { if (said.length < 8192) said += data; });
+    let why;
+    const stop = (reason) => {
+      why ??= reason;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Gone already. */ }
+    };
+    const timer = setTimeout(() => stop(`swiftc took over ${COMPILE_TIMEOUT / 60_000} minutes`), COMPILE_TIMEOUT);
+    const aborted = () => stop('The operation was aborted');
+    signal?.addEventListener('abort', aborted, { once: true });
+    const done = (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      if (error) reject(error); else resolve();
+    };
+    child.on('error', done);
+    child.on('close', (code) => done(code === 0 && !why ? undefined : new Error(why ?? `swiftc failed: ${lastLine(said) ?? `exit ${code}`}`)));
+  });
+}
+
 /** Compile the macOS view from this approved plugin's source into a private cache. */
 async function popoverExecutable(signal) {
   const source = fileURLToPath(new URL('./usage-popover.swift', import.meta.url));
@@ -266,9 +299,14 @@ async function popoverExecutable(signal) {
     if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || !(info.mode & 0o100)) throw new Error('popover executable is not private');
     return executable;
   }
+  // What a compile that never finished left, such as one Orca quit during: not one running now.
+  for (const name of readdirSync(directory)) {
+    const path = join(directory, name);
+    try { if (name.endsWith('.tmp') && Date.now() - lstatSync(path).mtimeMs > 10 * 60_000) rmSync(path, { force: true }); } catch {}
+  }
   const temp = `${executable}.${process.pid}.tmp`;
   try {
-    await run('/usr/bin/swiftc', ['-O', source, '-o', temp], { timeout: 60_000, windowsHide: true, signal });
+    await compile(['-O', source, '-o', temp], signal);
     chmodSync(temp, 0o700);
     renameSync(temp, executable);
     return executable;
@@ -395,20 +433,23 @@ export default function activate(orca) {
     ).finally(() => void refresh());
   };
   if (process.platform === 'darwin') {
-    // Ahead of the first click, which then opens it at once instead of waiting for swiftc.
-    popoverBinary().catch((e) => console.error('Remote Claude usage popover:', e.message));
     popover = createPopover(async () => {
       const child = spawn(await popoverBinary(), [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.stderr.on('data', (data) => console.error('Remote Claude usage popover:', String(data).trim()));
       return child;
-    }, (action) => (action === 'update' ? runUpdate() : action === 'host-claude-update' ? runHostClaudeUpdate() : fetchRemote(0)));
+    }, (action) => {
+      if (action === 'update') runUpdate();
+      else if (action === 'host-claude-update') runHostClaudeUpdate();
+      // A click showed it: refreshed then, at most once a minute; its button refreshes at once.
+      else fetchRemote(action === 'shown' ? 60_000 : 0);
+    });
+    // Compiled if need be, then started hidden ahead of the first click, which then only shows it.
+    popover.warm().catch((e) => console.error('Remote Claude usage popover:', e.message));
   }
   orca.commands?.register('usage.open', async () => {
     if (popover) {
-      const currentPopover = popover;
       try {
-        await currentPopover.toggle(popoverState);
-        if (currentPopover.isOpen()) fetchRemote(60_000);
+        await popover.toggle(popoverState);
       } catch (e) {
         console.error('Remote Claude usage popover:', e.message);
         return '无法打开远程 Claude 用量弹窗';
@@ -421,10 +462,25 @@ export default function activate(orca) {
   // Reads local files; asks the host only through refreshDue's throttle, or when the popover opens.
   timer = setInterval(refresh, 10_000);
   timer.unref?.();
+  // What cc-remote saves shows once saved: a refresh's usage before the update checks that `cc-remote
+  // usage` runs after it are done, and a chat turn's limits. The timer still reads it without this.
+  try {
+    watcher = watch(dir, () => {
+      if (soon) return;
+      soon = setTimeout(() => { soon = undefined; void refresh(); }, 200);
+      soon.unref?.();
+    });
+    watcher.on('error', () => {});
+    watcher.unref?.();
+  } catch { /* No cache folder yet. */ }
 }
 
 export function deactivate() {
   if (timer) clearInterval(timer);
+  watcher?.close();
+  watcher = undefined;
+  if (soon) clearTimeout(soon);
+  soon = undefined;
   popover?.stop();
   popover = undefined;
   stopCompiling?.abort();

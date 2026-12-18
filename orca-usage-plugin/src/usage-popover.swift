@@ -126,6 +126,26 @@ final class Placeholder: NSView {
     }
 }
 
+/// The panel's rounded background and its hairline border. Its colours are set in updateLayer, under
+/// the view's own light or dark appearance, which AppKit calls again when that changes: the panel waits
+/// hidden for hours, through automatic appearance's switches, and colours resolved once when it was laid
+/// out left it dark under light mode's black text.
+final class Backdrop: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+}
+
 /// A button that takes the click which also brings the panel forward.
 class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -339,6 +359,8 @@ final class Popover: NSObject, NSWindowDelegate {
         let target = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main ?? NSScreen.screens[0]
         // Laid out already for the screen it was last on; another one may have another scale.
         if target !== screen { screen = target; render() } else { place() }
+        // What changed while it was hidden, such as the appearance, drawn before it shows.
+        panel.displayIfNeeded()
         panel.orderFrontRegardless()
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self else { return }
@@ -390,13 +412,7 @@ final class Popover: NSObject, NSWindowDelegate {
         height = min(450, bodyHeight + 58)
         place()
 
-        let background = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        background.wantsLayer = true
-        background.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        background.layer?.cornerRadius = 12
-        background.layer?.masksToBounds = true
-        background.layer?.borderWidth = 0.5
-        background.layer?.borderColor = NSColor.separatorColor.cgColor
+        let background = Backdrop(frame: NSRect(x: 0, y: 0, width: width, height: height))
         panel.contentView = background
 
         let title = label("远程 Claude 用量", size: 13, weight: .semibold)

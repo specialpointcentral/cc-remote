@@ -1,5 +1,38 @@
 import AppKit
 import Foundation
+import SQLite3
+
+/// Orca's worker appearance.read returns only a revision. Read the active desktop
+/// profile's theme in read-only mode. A system theme or unfamiliar layout leaves
+/// the panel's appearance unset so AppKit follows macOS, including automatic changes.
+private func orcaAppearance() -> NSAppearance.Name? {
+    struct Index: Decodable { let activeProfileId: String }
+    let env = ProcessInfo.processInfo.environment
+    let root = [env["ORCA_USER_DATA_PATH"], env["ORCA_USER_DATA"]]
+        .compactMap { $0 }.first { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/orca")
+    guard let data = try? Data(contentsOf: root.appendingPathComponent("orca-profile-index.json")),
+          let id = try? JSONDecoder().decode(Index.self, from: data).activeProfileId,
+          id.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil else { return nil }
+    let file = root.appendingPathComponent("profiles/\(id)/profile-state.db")
+    guard let authority = try? String(contentsOf: file.appendingPathExtension("authority"), encoding: .utf8),
+          authority.trimmingCharacters(in: .whitespacesAndNewlines) == "sqlite" else { return nil }
+
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else { return nil }
+    let query = "SELECT json_extract(payload, '$.theme') FROM profile_state_documents WHERE domain = 'settings'"
+    var statement: OpaquePointer?
+    defer { sqlite3_finalize(statement) }
+    guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK,
+          sqlite3_step(statement) == SQLITE_ROW,
+          let value = sqlite3_column_text(statement, 0) else { return nil }
+    switch String(cString: value) {
+    case "dark": return .darkAqua
+    case "light": return .aqua
+    default: return nil
+    }
+}
 
 struct UsageRow: Decodable {
     let label: String
@@ -308,6 +341,7 @@ final class Popover: NSObject, NSWindowDelegate {
     var state = UsageState(rows: [], tokens: nil, querying: true, queryFailed: false, host: nil, update: nil, hostClaude: nil)
     var height: CGFloat = 100
     var outsideMonitor: Any?
+    private var appearanceTimer: Timer?
     /// Where and when a click outside closed it. A click on the status-bar item does that too, before
     /// its toggle comes: that toggle mustn't open it again.
     var closedBy: (point: NSPoint, at: Date)?
@@ -354,7 +388,20 @@ final class Popover: NSObject, NSWindowDelegate {
         open(at: point)
     }
 
+    private func syncAppearance() {
+        let name = orcaAppearance()
+        if panel.appearance?.name != name {
+            panel.appearance = name.flatMap { NSAppearance(named: $0) }
+        }
+    }
+
     func open(at point: NSPoint) {
+        syncAppearance()
+        // Only while visible. The next click always reads the latest setting.
+        appearanceTimer?.invalidate()
+        appearanceTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.syncAppearance()
+        }
         anchor = point
         let target = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main ?? NSScreen.screens[0]
         // Laid out already for the screen it was last on; another one may have another scale.
@@ -371,6 +418,8 @@ final class Popover: NSObject, NSWindowDelegate {
     }
 
     func close(clickedAt point: NSPoint? = nil) {
+        appearanceTimer?.invalidate()
+        appearanceTimer = nil
         panel.orderOut(nil)
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
         outsideMonitor = nil

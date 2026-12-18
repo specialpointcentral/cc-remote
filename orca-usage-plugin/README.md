@@ -10,6 +10,13 @@ and is kept up to date with what the plugin shows, so a click only shows it, fil
 for each click took one to two seconds on a busy machine. With no values yet, it shows placeholder
 bars while the refresh runs. What cc-remote saves shows as soon as it is saved: the plugin watches
 its cache folder.
+
+The macOS popover uses Orca's light or dark mode. On opening and once a second while
+visible, it reads the active profile ID and queries only the theme field in Orca's
+local SQLite settings, opened read-only. System mode, an unreadable profile or an
+unrecognized storage layout leaves the popover following macOS. It uses native
+AppKit colours for each mode. It never changes Orca or system appearance.
+
 Clicking the status-bar item runs
 `cc-remote usage` to refresh quota (at most once a minute), and the plugin refreshes on its own once
 what it shows is 20 minutes old (30 minutes after a failure); quota data older than 30 minutes or
@@ -33,3 +40,5 @@ Orca 1.4.248 or newer is required. Normal cc-remote turns refresh the limits the
 item or run `cc-remote usage` to refresh the full list of limits.
 
 Run `orca plugin test . --json` and `orca plugin check . --json` to verify the plugin.
+On macOS, run `python3 ../scripts/test-popover-theme.py` from this source directory
+to test appearance changes with temporary profiles.
